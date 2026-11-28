@@ -1,0 +1,189 @@
+package main
+
+import (
+	"flag"
+	"fmt"
+	"log"
+	"os"
+	"os/signal"
+	"strings"
+	"syscall"
+	"time"
+)
+
+const version = "gost2-lite 0.2.0"
+const defaultTimeout = 10 * time.Second
+
+// 定义默认端口列表（按需增减，支持范围如 {2200, 2210}）
+var defaultNoWaitPorts = PortSet{
+	{22, 22},     // SSH
+	{25, 25},     // SMTP
+	{110, 110},   // POP3
+	{143, 143},   // IMAP
+	{3306, 3306}, // MySQL
+}
+
+type stringList []string
+
+func (l *stringList) String() string     { return strings.Join(*l, ",") }
+func (l *stringList) Set(v string) error { *l = append(*l, v); return nil }
+
+func main() {
+	var (
+		listen, forward stringList
+		cfgFile         string
+		dbg, showVer    bool
+		base            = RouteDefaults{
+			Timeout:        defaultTimeout,
+			Idle:           5 * time.Minute,
+			HalfClose:      time.Minute,
+			FirstWriteWait: defaultFirstWriteWait,
+			Sock:           defaultSockOpts,
+			Splice:         true,
+			FreeBuf:        true,
+		}
+	)
+	flag.Var(&listen, "L", "listen address, can be repeated. e.g. socks5://:1080 http://:8080 ss://aes-256-gcm:pass@:8388 tcp://:8080/host:80")
+	flag.Var(&forward, "F", "forward proxy, can be repeated to build a chain. e.g. socks5://user:pass@host:1080 http://host:8080 ss://2022-blake3-aes-256-gcm:pass@host:8388 tcp://host:9000")
+	flag.StringVar(&cfgFile, "C", "", "path of a JSON config file")
+	flag.IntVar(&base.Retries, "retries", base.Retries, "dial retry count on failure (0 = no retry)")
+	flag.DurationVar(&base.Timeout, "timeout", base.Timeout, "total connection setup timeout, including inbound handshake, dial retries and first write (<=0 falls back to 10s)")
+	flag.DurationVar(&base.Idle, "idle", base.Idle, "close both sides when there is no read/write in either direction for this long (0 = disable)")
+	flag.DurationVar(&base.HalfClose, "halfclose", base.HalfClose, "idle timeout for the remaining direction after one side half-closed (0 = only limited by -idle)")
+	flag.DurationVar(&base.FirstWriteWait, "first_write_wait", base.FirstWriteWait, "max time to wait for client first packet to coalesce with SS header (0 = disable wait)")
+	flag.Var(&base.NoWaitPorts, "nowait_ports", "target TCP ports that skip SS first-packet wait, comma-separated or repeatable (e.g. 22,25,3306 or 2200-2210) (default "+defaultNoWaitPorts.String()+", pass \"\" to clear)")
+	flag.DurationVar(&base.Sock.KeepAliveIdle, "keepalive_idle", base.Sock.KeepAliveIdle, "TCP keepalive idle time before sending probes (min 15s)")
+	flag.DurationVar(&base.Sock.KeepAliveTime, "keepalive_time", base.Sock.KeepAliveTime, "TCP keepalive interval between probes (<=0 falls back to 30s)")
+	flag.IntVar(&base.Sock.KeepAliveCnt, "keepalive_cnt", base.Sock.KeepAliveCnt, "TCP keepalive max probe count (<=0 falls back to 6)")
+	flag.BoolVar(&base.Sock.NoDelay, "tcp_nodelay", base.Sock.NoDelay, "set TCP_NODELAY (disable Nagle) on accepted and dialed connections")
+	flag.DurationVar(&base.Sock.UserTimeout, "user_timeout", base.Sock.UserTimeout, "Linux TCP_USER_TIMEOUT for accepted and dialed connections (0 = kernel default)")
+	flag.BoolVar(&base.Splice, "splice", base.Splice, "use Linux splice(2) zero-copy for non-SS TCP-to-TCP forwarding (disables -idle on spliced connections; relies on keepalive/user_timeout/halfclose)")
+	flag.StringVar(&base.Bind.Interface, "interface", "", "egress network interface for outgoing connections (e.g. eth0)")
+	flag.StringVar(&base.Bind.LAddr, "laddr", "", "local IP used as source address for outgoing connections")
+	flag.BoolVar(&base.FreeBuf, "free_buf", base.FreeBuf, "recycle SS reader fallback buffers via shared sync.Pool when drained (4K/18K for AEAD v1, 18K/72K for SS-2022; shared 18K pool); can be overridden per -L/-F SS node via ?free_buf=true|false")
+	flag.BoolVar(&dbg, "D", false, "enable debug log")
+	flag.BoolVar(&showVer, "V", false, "print version")
+	flag.Usage = func() {
+		fmt.Fprintf(os.Stderr, "Usage: %s [-L scheme://...]... [-F scheme://...]... [-C config.json] [-D]\n\n", os.Args[0])
+		flag.PrintDefaults()
+	}
+	flag.Parse()
+	if showVer {
+		fmt.Println(version)
+		return
+	}
+	flagSet := make(map[string]bool)
+	flag.Visit(func(f *flag.Flag) {
+		flagSet[f.Name] = true
+	})
+	if !flagSet["nowait_ports"] {
+		base.NoWaitPorts = defaultNoWaitPorts
+	}
+	//log.SetFlags(log.LstdFlags)
+	log.SetFlags(log.LstdFlags | log.Lmicroseconds)
+	log.SetOutput(os.Stdout)
+	// 禁用防重放保护，需在进程外启动时设置
+	//os.Setenv("SHADOWSOCKS_SF_CAPACITY", "0")
+
+	var routes []RouteConfig
+	if cfgFile != "" {
+		cfg, err := LoadConfig(cfgFile)
+		if err != nil {
+			log.Fatal(err)
+		}
+		if !flagSet["D"] {
+			dbg = cfg.Debug
+		}
+		// 除 debug 全局继承外,其余顶层配置仅在顶层无节点时作为默认向下继承(命令行显式参数优先)
+		if !cfg.hasTopRoute() {
+			base = cfg.apply(base, flagSet)
+		}
+		routes = cfg.AllRoutes()
+	}
+	// 命令行 -L/-F 组成一个 route(所有 -L 共用全部 -F 链,与 gost v2 一致)
+	if len(forward) > 0 && len(listen) == 0 {
+		log.Fatal("-F given without -L")
+	}
+	if len(listen) > 0 {
+		routes = append([]RouteConfig{{ServeNodes: listen, ChainNodes: forward}}, routes...)
+	}
+	if len(routes) == 0 {
+		flag.Usage()
+		os.Exit(2)
+	}
+	debug = dbg
+	debugf("defaults: retries=%d timeout=%s idle=%s halfclose=%s splice=%v(supported=%v) user_timeout=%s free_buf=%v",
+		base.Retries, base.Timeout, base.Idle, base.HalfClose, base.Splice, spliceSupported, base.Sock.UserTimeout, base.FreeBuf)
+
+	var services []*Service
+	for i, r := range routes {
+		if len(r.ServeNodes) == 0 {
+			log.Fatalf("route %d: no ServeNodes", i)
+		}
+		rd := r.apply(base, nil)
+		if rd.Timeout <= 0 {
+			rd.Timeout = defaultTimeout
+		}
+		chain, err := NewChain(r.ChainNodes, rd.Retries, rd.FreeBuf)
+		if err != nil {
+			log.Fatalf("route %d: %v", i, err)
+		}
+		chain.Timeout = rd.Timeout
+		chain.Bind = rd.Bind
+		if len(chain.Hops) > 0 {
+			var hs []string
+			for _, h := range chain.Hops {
+				hs = append(hs, h.String())
+			}
+			log.Printf("route %d chain: local -> %s -> target", i, strings.Join(hs, " -> "))
+		}
+		opts := RelayOpts{
+			IdleTimeout:      rd.Idle,
+			HalfCloseTimeout: rd.HalfClose,
+			FirstWriteWait:   rd.FirstWriteWait,
+			NoWaitPorts:      rd.NoWaitPorts,
+			Splice:           rd.Splice,
+		}
+		for _, s := range r.ServeNodes {
+			n, err := ParseNode(s, "socks5", rd.FreeBuf)
+			if err != nil {
+				log.Fatalf("route %d: %v", i, err)
+			}
+			svc, err := NewService(n, chain, opts, rd.Sock)
+			if err != nil {
+				log.Fatalf("route %d: %v", i, err)
+			}
+			services = append(services, svc)
+		}
+	}
+
+	for _, s := range services {
+		if err := s.Listen(); err != nil {
+			for _, started := range services {
+				started.Close()
+			}
+			log.Fatalf("%s: %v", s.node.Addr, err)
+		}
+	}
+
+	errc := make(chan error, len(services))
+	for _, s := range services {
+		go func(s *Service) { errc <- fmt.Errorf("%s: %w", s.node.Addr, s.Run()) }(s)
+	}
+	sig := make(chan os.Signal, 1)
+	signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
+	exitCode := 0
+	select {
+	case err := <-errc:
+		log.Printf("service stopped: %v", err)
+		exitCode = 1
+	case s := <-sig:
+		log.Printf("received %v, shutting down", s)
+	}
+	for _, s := range services {
+		s.Close()
+	}
+	if exitCode != 0 {
+		os.Exit(exitCode)
+	}
+}
