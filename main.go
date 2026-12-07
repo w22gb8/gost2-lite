@@ -6,13 +6,21 @@ import (
 	"log"
 	"os"
 	"os/signal"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
+
+	"github.com/go-gost/go-shadowsocks2/shadowaead"
+	shadowaead2022 "github.com/go-gost/go-shadowsocks2/shadowaead_2022"
 )
 
-const version = "gost2-lite 0.2.0"
-const defaultTimeout = 10 * time.Second
+const (
+	version          = "gost2-lite 0.2.0"
+	defaultTimeout   = 5 * time.Second
+	defaultReplayCap = 10000
+	envReplayCap     = "SHADOWSOCKS_SF_CAPACITY"
+)
 
 // 定义默认端口列表（按需增减，支持范围如 {2200, 2210}）
 var defaultNoWaitPorts = PortSet{
@@ -21,6 +29,7 @@ var defaultNoWaitPorts = PortSet{
 	{110, 110},   // POP3
 	{143, 143},   // IMAP
 	{3306, 3306}, // MySQL
+	{55555, 55555},
 }
 
 type stringList []string
@@ -33,34 +42,38 @@ func main() {
 		listen, forward stringList
 		cfgFile         string
 		dbg, showVer    bool
+		replayCap       = defaultReplayCap
 		base            = RouteDefaults{
-			Timeout:        defaultTimeout,
-			Idle:           5 * time.Minute,
-			HalfClose:      time.Minute,
-			FirstWriteWait: defaultFirstWriteWait,
+			Timeout:          defaultTimeout,
+			Idle:             5 * time.Minute,
+			CloseUpTimeout:   2 * time.Second,
+			CloseDownTimeout: time.Minute,
+			FirstWriteWait:   defaultFirstWriteWait,
 			Sock:           defaultSockOpts,
 			Splice:         true,
-			FreeBuf:        true,
 		}
 	)
 	flag.Var(&listen, "L", "listen address, can be repeated. e.g. socks5://:1080 http://:8080 ss://aes-256-gcm:pass@:8388 tcp://:8080/host:80")
 	flag.Var(&forward, "F", "forward proxy, can be repeated to build a chain. e.g. socks5://user:pass@host:1080 http://host:8080 ss://2022-blake3-aes-256-gcm:pass@host:8388 tcp://host:9000")
 	flag.StringVar(&cfgFile, "C", "", "path of a JSON config file")
 	flag.IntVar(&base.Retries, "retries", base.Retries, "dial retry count on failure (0 = no retry)")
-	flag.DurationVar(&base.Timeout, "timeout", base.Timeout, "total connection setup timeout, including inbound handshake, dial retries and first write (<=0 falls back to 10s)")
+	flag.DurationVar(&base.Timeout, "timeout", base.Timeout, "total connection setup timeout, including inbound handshake and dial/chain retries (<=0 falls back to 5s)")
 	flag.DurationVar(&base.Idle, "idle", base.Idle, "close both sides when there is no read/write in either direction for this long (0 = disable)")
-	flag.DurationVar(&base.HalfClose, "halfclose", base.HalfClose, "idle timeout for the remaining direction after one side half-closed (0 = only limited by -idle)")
+	flag.DurationVar(&base.CloseUpTimeout, "close_up_timeout", base.CloseUpTimeout, "idle timeout waiting client to target close after target to client finished first (<=0 = force close)")
+	flag.DurationVar(&base.CloseDownTimeout, "close_down_timeout", base.CloseDownTimeout, "idle timeout waiting target to client close after client to target finished first (<=0 = force close)")
 	flag.DurationVar(&base.FirstWriteWait, "first_write_wait", base.FirstWriteWait, "max time to wait for client first packet to coalesce with SS header (0 = disable wait)")
 	flag.Var(&base.NoWaitPorts, "nowait_ports", "target TCP ports that skip SS first-packet wait, comma-separated or repeatable (e.g. 22,25,3306 or 2200-2210) (default "+defaultNoWaitPorts.String()+", pass \"\" to clear)")
-	flag.DurationVar(&base.Sock.KeepAliveIdle, "keepalive_idle", base.Sock.KeepAliveIdle, "TCP keepalive idle time before sending probes (min 15s)")
-	flag.DurationVar(&base.Sock.KeepAliveTime, "keepalive_time", base.Sock.KeepAliveTime, "TCP keepalive interval between probes (<=0 falls back to 30s)")
+	flag.DurationVar(&base.Sock.KeepAliveIdle, "keepalive_idle", base.Sock.KeepAliveIdle, "TCP keepalive idle time before sending probes (<=0 = Go default and disable user_timeout, min 15s)")
+	flag.DurationVar(&base.Sock.KeepAliveTime, "keepalive_time", base.Sock.KeepAliveTime, "TCP keepalive interval between probes (<=0 falls back to 30s, min 1s)")
 	flag.IntVar(&base.Sock.KeepAliveCnt, "keepalive_cnt", base.Sock.KeepAliveCnt, "TCP keepalive max probe count (<=0 falls back to 6)")
 	flag.BoolVar(&base.Sock.NoDelay, "tcp_nodelay", base.Sock.NoDelay, "set TCP_NODELAY (disable Nagle) on accepted and dialed connections")
-	flag.DurationVar(&base.Sock.UserTimeout, "user_timeout", base.Sock.UserTimeout, "Linux TCP_USER_TIMEOUT for accepted and dialed connections (0 = kernel default)")
-	flag.BoolVar(&base.Splice, "splice", base.Splice, "use Linux splice(2) zero-copy for non-SS TCP-to-TCP forwarding (disables -idle on spliced connections; relies on keepalive/user_timeout/halfclose)")
+	flag.DurationVar(&base.Sock.UserTimeout, "user_timeout", base.Sock.UserTimeout, "Linux TCP_USER_TIMEOUT for accepted and dialed connections (0 = auto keepalive_idle+keepalive_time*keepalive_cnt, <0 = kernel default)")
+	flag.BoolVar(&base.Splice, "splice", base.Splice, "use Linux splice(2) zero-copy for non-SS TCP-to-TCP forwarding (disables -idle on spliced connections; relies on keepalive/user_timeout/close_up_timeout/close_down_timeout)")
 	flag.StringVar(&base.Bind.Interface, "interface", "", "egress network interface for outgoing connections (e.g. eth0)")
-	flag.StringVar(&base.Bind.LAddr, "laddr", "", "local IP used as source address for outgoing connections")
-	flag.BoolVar(&base.FreeBuf, "free_buf", base.FreeBuf, "recycle SS reader fallback buffers via shared sync.Pool when drained (4K/18K for AEAD v1, 18K/72K for SS-2022; shared 18K pool); can be overridden per -L/-F SS node via ?free_buf=true|false")
+	flag.StringVar(&base.Bind.LAddr, "laddr", "", "local IP used as source address for outgoing connections, single IP or dual-stack comma-separated (e.g. 1.2.3.4 or 1.2.3.4,2001:db8::1)")
+	flag.Var(&base.Bind.Mark, "mark", "Linux SO_MARK (iptables fwmark) for outgoing connections, e.g. 255 or 0xff (0 = disable)")
+	flag.StringVar(&base.Blacklist, "blacklist", "", "path to IP/CIDR blacklist config file (deny/allow prefixes; direct egress checks resolved IPs via Dialer.Control, forward checks literal IPs only)")
+	flag.IntVar(&replayCap, "replay-cap", defaultReplayCap, "max entries per replay filter generation (<=0 = disable; falls back to SHADOWSOCKS_SF_CAPACITY env)")
 	flag.BoolVar(&dbg, "D", false, "enable debug log")
 	flag.BoolVar(&showVer, "V", false, "print version")
 	flag.Usage = func() {
@@ -82,8 +95,7 @@ func main() {
 	//log.SetFlags(log.LstdFlags)
 	log.SetFlags(log.LstdFlags | log.Lmicroseconds)
 	log.SetOutput(os.Stdout)
-	// 禁用防重放保护，需在进程外启动时设置
-	//os.Setenv("SHADOWSOCKS_SF_CAPACITY", "0")
+	replayCapExplicit := flagSet["replay-cap"]
 
 	var routes []RouteConfig
 	if cfgFile != "" {
@@ -93,6 +105,10 @@ func main() {
 		}
 		if !flagSet["D"] {
 			dbg = cfg.Debug
+		}
+		if !replayCapExplicit && cfg.ReplayCap != nil {
+			replayCap = *cfg.ReplayCap
+			replayCapExplicit = true
 		}
 		// 除 debug 全局继承外,其余顶层配置仅在顶层无节点时作为默认向下继承(命令行显式参数优先)
 		if !cfg.hasTopRoute() {
@@ -111,9 +127,19 @@ func main() {
 		flag.Usage()
 		os.Exit(2)
 	}
+	if !replayCapExplicit {
+		if v := strings.TrimSpace(os.Getenv(envReplayCap)); v != "" {
+			if n, err := strconv.Atoi(v); err == nil {
+				replayCap = n
+			}
+		}
+	} else {
+		shadowaead.SetSaltCapacity(replayCap)
+		shadowaead2022.SetSaltCapacity(replayCap)
+	}
 	debug = dbg
-	debugf("defaults: retries=%d timeout=%s idle=%s halfclose=%s splice=%v(supported=%v) user_timeout=%s free_buf=%v",
-		base.Retries, base.Timeout, base.Idle, base.HalfClose, base.Splice, spliceSupported, base.Sock.UserTimeout, base.FreeBuf)
+	debugf("defaults: retries=%d timeout=%s idle=%s close_up=%s close_down=%s splice=%v(supported=%v) user_timeout=%s mark=%s blacklist=%q replay_cap=%d",
+		base.Retries, base.Timeout, base.Idle, base.CloseUpTimeout, base.CloseDownTimeout, base.Splice, spliceSupported, base.Sock.effectiveUserTimeout(), base.Bind.Mark.String(), base.Blacklist, replayCap)
 
 	var services []*Service
 	for i, r := range routes {
@@ -124,12 +150,19 @@ func main() {
 		if rd.Timeout <= 0 {
 			rd.Timeout = defaultTimeout
 		}
-		chain, err := NewChain(r.ChainNodes, rd.Retries, rd.FreeBuf)
+		chain, err := NewChain(r.ChainNodes, rd.Retries)
 		if err != nil {
 			log.Fatalf("route %d: %v", i, err)
 		}
 		chain.Timeout = rd.Timeout
 		chain.Bind = rd.Bind
+		if rd.Blacklist != "" {
+			bl, err := LoadIPBlacklist(rd.Blacklist)
+			if err != nil {
+				log.Fatalf("route %d: blacklist: %v", i, err)
+			}
+			chain.Blacklist = bl
+		}
 		if len(chain.Hops) > 0 {
 			var hs []string
 			for _, h := range chain.Hops {
@@ -139,13 +172,14 @@ func main() {
 		}
 		opts := RelayOpts{
 			IdleTimeout:      rd.Idle,
-			HalfCloseTimeout: rd.HalfClose,
+			CloseUpTimeout:   rd.CloseUpTimeout,
+			CloseDownTimeout: rd.CloseDownTimeout,
 			FirstWriteWait:   rd.FirstWriteWait,
 			NoWaitPorts:      rd.NoWaitPorts,
 			Splice:           rd.Splice,
 		}
 		for _, s := range r.ServeNodes {
-			n, err := ParseNode(s, "socks5", rd.FreeBuf)
+			n, err := ParseNode(s)
 			if err != nil {
 				log.Fatalf("route %d: %v", i, err)
 			}

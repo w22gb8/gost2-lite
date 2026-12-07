@@ -7,11 +7,11 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"io"
 	"log"
 	"net"
 	"net/netip"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -34,26 +34,39 @@ type Service struct {
 
 func NewService(n *Node, base *Chain, opts RelayOpts, sock SockOpts) (*Service, error) {
 	chain := *base // 每个 -L 可用查询参数覆盖
-	if v := n.Params.Get("retries"); v != "" {
-		if cnt, err := strconv.Atoi(v); err == nil {
-			chain.Retries = cnt
-		}
+	if cnt, ok, err := n.paramInt("retries"); err != nil {
+		return nil, fmt.Errorf("%q: %w", n.Raw, err)
+	} else if ok {
+		chain.Retries = cnt
 	}
-	if d, ok := n.paramDuration("timeout"); ok && d > 0 {
+	if d, ok, err := n.paramDuration("timeout"); err != nil {
+		return nil, fmt.Errorf("%q: %w", n.Raw, err)
+	} else if ok && d > 0 {
 		chain.Timeout = d
 	}
-	if d, ok := n.paramDuration("idle"); ok {
+	if d, ok, err := n.paramDuration("idle"); err != nil {
+		return nil, fmt.Errorf("%q: %w", n.Raw, err)
+	} else if ok {
 		opts.IdleTimeout = d
 	}
-	if d, ok := n.paramDuration("halfclose"); ok {
-		opts.HalfCloseTimeout = d
+	if d, ok, err := n.paramDuration("close_up_timeout"); err != nil {
+		return nil, fmt.Errorf("%q: %w", n.Raw, err)
+	} else if ok {
+		opts.CloseUpTimeout = d
+	}
+	if d, ok, err := n.paramDuration("close_down_timeout"); err != nil {
+		return nil, fmt.Errorf("%q: %w", n.Raw, err)
+	} else if ok {
+		opts.CloseDownTimeout = d
 	}
 	if b, ok, err := n.paramBool("splice"); err != nil {
 		return nil, fmt.Errorf("%q: %w", n.Raw, err)
 	} else if ok {
 		opts.Splice = b
 	}
-	if d, ok := n.paramDuration("first_write_wait"); ok {
+	if d, ok, err := n.paramDuration("first_write_wait"); err != nil {
+		return nil, fmt.Errorf("%q: %w", n.Raw, err)
+	} else if ok {
 		opts.FirstWriteWait = d
 	}
 	if n.Params.Has("nowait_ports") {
@@ -65,23 +78,29 @@ func NewService(n *Node, base *Chain, opts RelayOpts, sock SockOpts) (*Service, 
 		}
 		opts.NoWaitPorts = ps
 	}
-	if d, ok := n.paramDuration("keepalive_idle"); ok {
+	if d, ok, err := n.paramDuration("keepalive_idle"); err != nil {
+		return nil, fmt.Errorf("%q: %w", n.Raw, err)
+	} else if ok {
 		sock.KeepAliveIdle = d
 	}
-	if d, ok := n.paramDuration("keepalive_time"); ok {
+	if d, ok, err := n.paramDuration("keepalive_time"); err != nil {
+		return nil, fmt.Errorf("%q: %w", n.Raw, err)
+	} else if ok {
 		sock.KeepAliveTime = d
 	}
-	if v := n.Params.Get("keepalive_cnt"); v != "" {
-		if cnt, err := strconv.Atoi(v); err == nil {
-			sock.KeepAliveCnt = cnt
-		}
+	if cnt, ok, err := n.paramInt("keepalive_cnt"); err != nil {
+		return nil, fmt.Errorf("%q: %w", n.Raw, err)
+	} else if ok {
+		sock.KeepAliveCnt = cnt
 	}
 	if b, ok, err := n.paramBool("tcp_nodelay"); err != nil {
 		return nil, fmt.Errorf("%q: %w", n.Raw, err)
 	} else if ok {
 		sock.NoDelay = b
 	}
-	if d, ok := n.paramDuration("user_timeout"); ok {
+	if d, ok, err := n.paramDuration("user_timeout"); err != nil {
+		return nil, fmt.Errorf("%q: %w", n.Raw, err)
+	} else if ok {
 		sock.UserTimeout = d
 	}
 	chain.Sock = sock
@@ -89,10 +108,38 @@ func NewService(n *Node, base *Chain, opts RelayOpts, sock SockOpts) (*Service, 
 		chain.Bind.Interface = n.Params.Get("interface")
 	}
 	if n.Params.Has("laddr") {
-		chain.Bind.LAddr = n.Params.Get("laddr")
+		chain.Bind.LAddr = joinParamValues(n.Params["laddr"])
 	}
-	if err := chain.bindOpts().validate(); err != nil {
+	if n.Params.Has("mark") {
+		m, err := parseMark(n.Params.Get("mark"))
+		if err != nil {
+			return nil, fmt.Errorf("%q: %w", n.Raw, err)
+		}
+		chain.Bind.Mark = m
+	}
+	if err := chain.prepareBind(); err != nil {
 		return nil, fmt.Errorf("%q: %w", n.Raw, err)
+	}
+	if n.Params.Has("blacklist") {
+		var paths []string
+		for _, v := range n.Params["blacklist"] {
+			v = strings.TrimSpace(v)
+			if v != "" {
+				paths = append(paths, v)
+			}
+		}
+		if len(paths) > 0 {
+			bl, err := LoadIPBlacklistFiles(paths...)
+			if err != nil {
+				return nil, fmt.Errorf("%q: blacklist: %w", n.Raw, err)
+			}
+			chain.Blacklist = bl
+		} else {
+			chain.Blacklist = nil
+		}
+	}
+	if !chain.Blacklist.Empty() {
+		debugf("blacklist (%s %s): %d ranges", n.Scheme, n.Addr, len(chain.Blacklist.ranges))
 	}
 	s := &Service{node: n, sock: sock}
 	switch n.Scheme {
@@ -104,13 +151,16 @@ func NewService(n *Node, base *Chain, opts RelayOpts, sock SockOpts) (*Service, 
 		if h, p, err := net.SplitHostPort(srv); err != nil || h == "" || p == "" {
 			return nil, fmt.Errorf("%q: bad server %q", n.Raw, srv)
 		}
-		debugf("ss free_buf (ssc %s -> %s, %s): %v", n.Addr, srv, n.Method, n.FreeBuf)
+		if n.Pad.Enabled {
+			debugf("ss2022 ext_pad (ssc %s -> %s, %s): chunks=%d pad=%d..%d",
+				n.Addr, srv, n.Method, n.Pad.PadChunks, n.Pad.MinPad, n.Pad.MaxPad)
+		}
 		hop := &Node{
 			Scheme:   "ss",
 			Addr:     srv,
 			Method:   n.Method,
 			Password: n.Password,
-			FreeBuf:  n.FreeBuf,
+			Pad:      n.Pad,
 			ssClient: n.ssClient,
 		}
 		chain.Hops = append(append([]*Node{}, chain.Hops...), hop)
@@ -188,6 +238,7 @@ var (
 	socksAuthOK               = [...]byte{1, 0}
 	socksAuthFail             = [...]byte{1, 1}
 	socksReplyOK              = [...]byte{5, 0, 0, 1, 0, 0, 0, 0, 0, 0}
+	socksReplyNotAllowed      = [...]byte{5, byte(socks.ErrConnectionNotAllowed), 0, 1, 0, 0, 0, 0, 0, 0}
 	socksReplyHostUnreach     = [...]byte{5, byte(socks.ErrHostUnreachable), 0, 1, 0, 0, 0, 0, 0, 0}
 	socksReplyCmdUnsupported  = [...]byte{5, byte(socks.ErrCommandNotSupported), 0, 1, 0, 0, 0, 0, 0, 0}
 	socksReplyAddrUnsupported = [...]byte{5, byte(socks.ErrAddressNotSupported), 0, 1, 0, 0, 0, 0, 0, 0}
@@ -371,22 +422,46 @@ func (h *socks5Handler) Handle(conn net.Conn) {
 	cancel()
 	if err != nil {
 		replyDeadline(conn, dl, h.chain.Timeout)
-		_, _ = conn.Write(socksReplyHostUnreach[:])
-		log.Printf("socks5 %s -> %s: %v", conn.RemoteAddr(), target, err)
+		if errors.Is(err, errBlacklisted) {
+			_, _ = conn.Write(socksReplyNotAllowed[:])
+		} else {
+			_, _ = conn.Write(socksReplyHostUnreach[:])
+		}
+		debugf("socks5 %s -> %s: %v", conn.RemoteAddr(), target, err)
 		return
 	}
+	conn.SetDeadline(time.Time{})
 	if _, err := conn.Write(socksReplyOK[:]); err != nil {
 		rc.Close()
+		releaseRead(rc)
 		return
 	}
 	if len(leftover) > 0 {
 		if _, err := rc.Write(leftover); err != nil {
 			rc.Close()
+			releaseRead(rc)
 			return
 		}
 	}
 	debugf("socks5 %s <-> %s", conn.RemoteAddr(), target)
-	relay(conn, rc, h.opts, target, port, dl)
+	relay(conn, rc, h.opts, target, port)
+}
+
+const maxProbeDrain = 64 << 10
+
+// drainProbe 在握手校验失败后直接借用共享 4 KiB 池缓冲循环吸收残余数据直到对端关闭或建连超时 dl 到期,
+// 避免在固定阈值处提前断开产生探测指纹,也避免 io.Discard 额外借用内置 8 KiB 缓冲。
+func drainProbe(conn net.Conn) {
+	bp := core.GetBuf4K()
+	defer core.PutBuf4K(bp)
+	buf := *bp
+	for rem := maxProbeDrain; rem > 0; {
+		n, err := conn.Read(buf[:min(len(buf), rem)])
+		rem -= n
+		if err != nil || n == 0 {
+			return
+		}
+	}
 }
 
 // ---------------- shadowsocks server ----------------
@@ -402,8 +477,12 @@ func newSSHandler(n *Node, chain *Chain, opts RelayOpts) (*ssHandler, error) {
 	if err != nil {
 		return nil, err
 	}
-	if applySSFreeBuf(cfg.Cipher, n.FreeBuf) {
-		debugf("ss free_buf (listen %s, %s): %v", n.Addr, n.Method, n.FreeBuf)
+	if err := applySSPad(cfg.Cipher, n.Pad); err != nil {
+		return nil, err
+	}
+	if n.Pad.Enabled {
+		debugf("ss2022 ext_pad (listen %s, %s): chunks=%d pad=%d..%d",
+			n.Addr, n.Method, n.Pad.PadChunks, n.Pad.MinPad, n.Pad.MaxPad)
 	}
 	srv := core.NewTCPServer(cfg)
 	if err := srv.Init(); err != nil {
@@ -421,6 +500,7 @@ func (h *ssHandler) Handle(conn net.Conn) {
 		debugf("ss %s: %v", conn.RemoteAddr(), err)
 		return
 	}
+	defer releaseRead(sc)
 	tc, ok := sc.(interface{ Target() socks.Addr })
 	if !ok {
 		return
@@ -429,7 +509,7 @@ func (h *ssHandler) Handle(conn net.Conn) {
 	if target == nil {
 		// 握手失败:在剩余 dl 预算内有限度地吞掉数据,避免被主动探测
 		debugf("ss %s: bad handshake", conn.RemoteAddr())
-		io.Copy(io.Discard, io.LimitReader(conn, 64<<10))
+		drainProbe(conn)
 		return
 	}
 
@@ -438,7 +518,7 @@ func (h *ssHandler) Handle(conn net.Conn) {
 	rc, err := h.chain.Dial(ctx, targetStr)
 	cancel()
 	if err != nil {
-		log.Printf("ss %s -> %s: %v", conn.RemoteAddr(), targetStr, err)
+		debugf("ss %s -> %s: %v", conn.RemoteAddr(), targetStr, err)
 		return
 	}
 	var port uint16
@@ -446,7 +526,7 @@ func (h *ssHandler) Handle(conn net.Conn) {
 		port = binary.BigEndian.Uint16(target[len(target)-2:])
 	}
 	debugf("ss %s <-> %s", conn.RemoteAddr(), targetStr)
-	relay(layer(conn, sc), rc, h.opts, targetStr, port, dl)
+	relay(layer(conn, sc), rc, h.opts, targetStr, port)
 }
 
 // ---------------- tcp port forward ----------------
@@ -466,9 +546,9 @@ func (h *tcpForwardHandler) Handle(conn net.Conn) {
 	cancel()
 	if err != nil {
 		conn.Close()
-		log.Printf("tcp %s -> %s: %v", conn.RemoteAddr(), remote.addr, err)
+		debugf("tcp %s -> %s: %v", conn.RemoteAddr(), remote.addr, err)
 		return
 	}
 	debugf("tcp %s <-> %s", conn.RemoteAddr(), remote.addr)
-	relay(conn, rc, h.opts, remote.addr, remote.port, dl)
+	relay(conn, rc, h.opts, remote.addr, remote.port)
 }

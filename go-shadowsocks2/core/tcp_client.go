@@ -66,6 +66,9 @@ func (c *tcpClientConn) FirstWrite() error {
 }
 
 func (c *tcpClientConn) Read(b []byte) (int, error) {
+	if len(b) == 0 {
+		return 0, nil
+	}
 	if err := c.FirstWrite(); err != nil {
 		return 0, err
 	}
@@ -73,6 +76,9 @@ func (c *tcpClientConn) Read(b []byte) (int, error) {
 }
 
 func (c *tcpClientConn) Write(b []byte) (int, error) {
+	if len(b) == 0 {
+		return 0, nil
+	}
 	if !c.sent.Load() {
 		var n int
 		merged := false
@@ -89,6 +95,22 @@ func (c *tcpClientConn) Write(b []byte) (int, error) {
 		return 0, c.err
 	}
 	return c.core.Write(b)
+}
+
+func (c *tcpClientConn) ReleaseRead() {
+	if rr, ok := c.core.(interface{ ReleaseRead() }); ok {
+		rr.ReleaseRead()
+	}
+	if rr, ok := c.Conn.(interface{ ReleaseRead() }); ok {
+		rr.ReleaseRead()
+	}
+}
+
+func (c *tcpClientConn) LargeReadBuf() bool {
+	if lr, ok := c.core.(interface{ LargeReadBuf() bool }); ok {
+		return lr.LargeReadBuf()
+	}
+	return false
 }
 
 func (c *tcpClientConn) CloseWrite() error {

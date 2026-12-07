@@ -23,8 +23,11 @@ func NewSlidingWindow(windowSize uint64) *SlidingWindow {
 		windowSize = 2000 // SIP022 default
 	}
 
-	// Calculate bitmap size: need enough uint64s to cover windowSize bits
-	bitmapSize := (windowSize + 63) / 64
+	// Calculate bitmap size without uint64 addition overflow
+	bitmapSize := windowSize / 64
+	if windowSize%64 != 0 {
+		bitmapSize++
+	}
 
 	return &SlidingWindow{
 		maxPacketID: 0,
@@ -51,8 +54,8 @@ func (w *SlidingWindow) Validate(packetID uint64) bool {
 	}
 
 	// Packet too old: outside the window
-	// Avoid integer overflow by checking: packetID < maxPacketID - windowSize
-	if packetID < w.maxPacketID && w.maxPacketID-packetID > w.windowSize {
+	// Avoid integer overflow and off-by-one: valid offsets are strictly [0, windowSize-1]
+	if packetID < w.maxPacketID && w.maxPacketID-packetID >= w.windowSize {
 		return false
 	}
 

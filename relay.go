@@ -31,6 +31,14 @@ type firstWriter interface {
 	FirstWrite() error
 }
 type bufferedConn interface{ Buffered() int }
+type readReleaser interface{ ReleaseRead() }
+type largeReadBufer interface{ LargeReadBuf() bool }
+
+func releaseRead(c net.Conn) {
+	if rr, ok := c.(readReleaser); ok {
+		rr.ReleaseRead()
+	}
+}
 
 const defaultFirstWriteWait = 500 * time.Millisecond
 
@@ -104,13 +112,15 @@ func (ps PortSet) match(port uint16) bool {
 type RelayOpts struct {
 	// IdleTimeout:双向都没有任何读写活动超过该时间,则关闭两侧连接。
 	IdleTimeout time.Duration
-	// HalfCloseTimeout:一个方向 EOF(已向对端半关闭)后,另一个方向无数据活动时的空闲超时(有持续传输则不断开)。
-	HalfCloseTimeout time.Duration
+	// CloseUpTimeout:下行(远程→客户端)先结束后,等待上行(客户端→远程)结束的空闲超时(<=0 立即强制关闭两侧)。
+	CloseUpTimeout time.Duration
+	// CloseDownTimeout:上行(客户端→远程)先结束后,等待下行(远程→客户端)结束的空闲超时(<=0 立即强制关闭两侧)。
+	CloseDownTimeout time.Duration
 	// FirstWriteWait:SS 首包合并等待客户端数据的最长时间;<=0 表示不等待直接写出握手头。
 	FirstWriteWait time.Duration
 	// NoWaitPorts:命中这些目标 TCP 端口时,SS 首包不等待客户端数据直接写出握手头。
 	NoWaitPorts PortSet
-	// Splice:非 SS 纯 TCP 转发在 Linux 上使用 splice(2) 零拷贝(此时 IdleTimeout 不生效,靠 keepalive/user_timeout/halfclose 兜底)。
+	// Splice:非 SS 纯 TCP 转发在 Linux 上使用 splice(2) 零拷贝(此时 IdleTimeout 不生效,靠 keepalive/user_timeout/close_up_timeout/close_down_timeout 兜底)。
 	Splice bool
 }
 
@@ -152,6 +162,19 @@ func (c *halfConn) Buffered() int {
 	return 0
 }
 
+func (c *halfConn) ReleaseRead() {
+	if rr, ok := c.Conn.(readReleaser); ok {
+		rr.ReleaseRead()
+	}
+}
+
+func (c *halfConn) LargeReadBuf() bool {
+	if lr, ok := c.Conn.(largeReadBufer); ok {
+		return lr.LargeReadBuf()
+	}
+	return false
+}
+
 func rawOf(c net.Conn) net.Conn {
 	if h, ok := c.(*halfConn); ok {
 		return h.raw
@@ -164,29 +187,55 @@ func layer(base, upper net.Conn) net.Conn {
 	return &halfConn{Conn: upper, raw: rawOf(base)}
 }
 
-// 两级共享缓冲(来自 core):空闲连接只占 4 KiB;一旦单次读满就升级到 32766 B(2 * 0x3FFF,
-// 恰好对齐两条 SS 记录,避免 32768 拆出 2 字节尾包),连续多次只读到很少数据再降回 4 KiB。
-// copyActive 单向拷贝,每次成功读/写都刷新 last(用于 idle 判断)。
+// 共享缓冲分级(来自 core):
+//   - 默认 4 KiB <-> 32766 B(2 * 0x3FFF,恰好对齐两条 SS 记录,避免 32768 拆出 2 字节尾包);
+//   - 仅当 SS-2022 对端发送 32K/64K 大帧时(LargeReadBuf() 为真),按需升到 72 KiB 实现原地解密与整块写出,
+//     消除 2B/3B 碎片包;32K/72K 档下连续 8 次小读(<= 2 KiB)均自动降回 4 KiB。
+var bootTime = time.Now()
+
+const lastTouchInterval = int64(100 * time.Millisecond)
+
+const (
+	copyTier4K = iota
+	copyTier32K
+	copyTier72K
+)
+
+func putCopyBuf(bp *[]byte, tier int) {
+	switch tier {
+	case copyTier72K:
+		core.PutBuf72K(bp)
+	case copyTier32K:
+		core.PutBuf32K(bp)
+	default:
+		core.PutBuf4K(bp)
+	}
+}
+
+func touchLast(last *atomic.Int64) {
+	now := int64(time.Since(bootTime))
+	if now-last.Load() >= lastTouchInterval {
+		last.Store(now)
+	}
+}
+
+// copyActive 单向拷贝,写活跃时按 100ms 节流刷新单调时间戳 last(用于 idle / 半关闭超时判断)。
 // 源端正常 EOF 返回 nil。
 func copyActive(dst, src net.Conn, last *atomic.Int64) error {
 	bp := core.GetBuf4K()
-	big := false
+	tier := copyTier4K
 	defer func() {
-		if big {
-			core.PutBuf32K(bp)
-		} else {
-			core.PutBuf4K(bp)
-		}
+		putCopyBuf(bp, tier)
 	}()
+	largeSrc, _ := src.(largeReadBufer)
 	buf := *bp
 	quiet := 0 // 连续"小读"次数
 	for {
 		n, rerr := src.Read(buf)
 		if n > 0 {
-			//last.Store(time.Now().UnixNano())
 			w, werr := dst.Write(buf[:n])
 			if w > 0 {
-				last.Store(time.Now().UnixNano())
+				touchLast(last)
 			}
 			if werr != nil {
 				return werr
@@ -195,14 +244,19 @@ func copyActive(dst, src net.Conn, last *atomic.Int64) error {
 				return io.ErrShortWrite
 			}
 			switch {
-			case !big && n == len(buf): // 读满:升级
+			case tier < copyTier72K && largeSrc != nil && largeSrc.LargeReadBuf():
+				// SS-2022 32K/64K 大帧:按需升 72 KiB
+				putCopyBuf(bp, tier)
+				bp, tier = core.GetBuf72K(), copyTier72K
+				buf, quiet = *bp, 0
+			case tier == copyTier4K && n == len(buf): // 读满 4K:升级到 32K
 				core.PutBuf4K(bp)
-				bp, big = core.GetBuf32K(), true
+				bp, tier = core.GetBuf32K(), copyTier32K
 				buf = *bp
-			case big && n <= core.Buf4KSize/2: // 大缓冲下只读到很少:累计,连续 8 次就降级
+			case tier > copyTier4K && n <= core.Buf4KSize/2: // 32K/72K 档下只读到很少:累计,连续 8 次就降级
 				if quiet++; quiet >= 8 {
-					core.PutBuf32K(bp)
-					bp, big = core.GetBuf4K(), false
+					putCopyBuf(bp, tier)
+					bp, tier = core.GetBuf4K(), copyTier4K
 					buf, quiet = *bp, 0
 				}
 			default:
@@ -227,30 +281,24 @@ func replyDeadline(conn net.Conn, dl time.Time, timeout time.Duration) {
 
 // relay 在 a、b 之间双向转发。
 //
-//   - 某一方向读到 EOF:对另一侧执行 CloseWrite(半关闭)并继续转发反方向数据,
-//     半关闭后有持续数据活动则不断开,无数据空闲满 HalfCloseTimeout(或总空闲满 IdleTimeout)时关闭两侧。
+//   - 某一方向读到 EOF:对目标侧执行 CloseWrite(半关闭)并按方向进入半关闭空闲计时:
+//     上行(a→b)先结束用 CloseDownTimeout,下行(b→a)先结束用 CloseUpTimeout(<=0 则立即关闭两侧)。
 //   - 双向 IdleTimeout 内均无读写:关闭两侧。
-//   - 任一方向出错(非 EOF):关闭两侧。CloseWrite 失败或不支持时只忽略,不关闭两侧,
-//     由 HalfCloseTimeout / IdleTimeout 兜底。
+//   - 任一方向出错(非 EOF):立即关闭两侧。
 //
 // coalesceFirstWrite 在启动并发双向转发前,单协程尝试读取客户端首包并与上游 SS 握手头合并发送。
 //   - wait <= 0 时跳过等待,立即发出纯头(全局关闭等待或命中 NoWaitPorts)。
 //   - a 为原生 TCP 连接且 wait > 0:短暂等待首包(最多 wait),收到即合并写出;超时或 0 字节半关闭(EOF)补发纯头后继续转发。
 //   - a 为协议封装连接(如 -L ss 经 -F ss 中转):若已有解码好的首包缓存则零等待直接合并写出,否则不设读超时(避免截断 AEAD 记录)立即补发纯头。
-func coalesceFirstWrite(a net.Conn, b firstWriter, wait time.Duration, dl time.Time) bool {
+func coalesceFirstWrite(a net.Conn, b firstWriter, wait time.Duration) bool {
 	if wait > 0 {
 		if _, ok := a.(*net.TCPConn); ok {
 			bp := core.GetBuf4K()
 			defer core.PutBuf4K(bp)
 			buf := *bp
-			t0 := time.Now()
-			a.SetReadDeadline(t0.Add(wait))
+			a.SetReadDeadline(time.Now().Add(wait))
 			n, err := a.Read(buf)
 			a.SetReadDeadline(time.Time{})
-			if !dl.IsZero() {
-				// 扣除等待客户端首包消耗的时间,避免 -timeout 较短或拨号接近 dl 时误杀服务端先发协议
-				rawOf(b).SetDeadline(dl.Add(time.Since(t0)))
-			}
 			if n > 0 {
 				if _, werr := b.Write(buf[:n]); werr != nil {
 					return false
@@ -282,9 +330,12 @@ func coalesceFirstWrite(a net.Conn, b firstWriter, wait time.Duration, dl time.T
 	return b.FirstWrite() == nil
 }
 
-func relay(a, b net.Conn, o RelayOpts, target string, port uint16, dl time.Time) {
+func relay(a, b net.Conn, o RelayOpts, target string, port uint16) {
 	closeAll := sync.OnceFunc(func() { a.Close(); b.Close() })
 	defer closeAll()
+
+	rawOf(a).SetDeadline(time.Time{})
+	rawOf(b).SetDeadline(time.Time{})
 
 	if fw, ok := b.(firstWriter); ok && fw.NeedFirstWrite() {
 		wait := o.FirstWriteWait
@@ -292,7 +343,9 @@ func relay(a, b net.Conn, o RelayOpts, target string, port uint16, dl time.Time)
 			debugf("relay nowait: %s -> %s", a.RemoteAddr(), target)
 			wait = 0
 		}
-		if !coalesceFirstWrite(a, fw, wait, dl) {
+		if !coalesceFirstWrite(a, fw, wait) {
+			releaseRead(a)
+			releaseRead(b)
 			return
 		}
 	}
@@ -305,20 +358,21 @@ func relay(a, b net.Conn, o RelayOpts, target string, port uint16, dl time.Time)
 		if err != nil {
 			return
 		}
-		aTCP.SetDeadline(time.Time{})
-		bTCP.SetDeadline(time.Time{})
-		relaySplice(aTCP, bTCP, o.HalfCloseTimeout, closeAll)
+		relaySplice(aTCP, bTCP, o.CloseUpTimeout, o.CloseDownTimeout, closeAll)
 		return
 	}
-	rawOf(a).SetDeadline(time.Time{})
-	rawOf(b).SetDeadline(time.Time{})
 
 	var last atomic.Int64
-	last.Store(time.Now().UnixNano())
+	last.Store(int64(time.Since(bootTime)))
 
-	res := make(chan error, 2)
-	cp := func(dst, src net.Conn) {
+	type copyResult struct {
+		isUpstream bool // true: a(客户端)→b(远程/目标); false: b(远程/目标)→a(客户端)
+		err        error
+	}
+	res := make(chan copyResult, 2)
+	cp := func(dst, src net.Conn, isUpstream bool) {
 		err := copyActive(dst, src, &last)
+		releaseRead(src)
 		if err == nil {
 			if cw, ok := dst.(closeWriter); ok {
 				_ = cw.CloseWrite()
@@ -326,15 +380,16 @@ func relay(a, b net.Conn, o RelayOpts, target string, port uint16, dl time.Time)
 		} else {
 			closeAll()
 		}
-		res <- err
+		res <- copyResult{isUpstream: isUpstream, err: err}
 	}
-	go cp(a, b)
-	go cp(b, a)
+	go cp(b, a, true)
+	go cp(a, b, false)
 
 	var (
-		timer  *time.Timer
-		timerC <-chan time.Time
-		halfAt int64 // >0 表示已发生单向正常半关闭,记录半关闭时刻(UnixNano)
+		timer   *time.Timer
+		timerC  <-chan time.Time
+		halfAt  int64         // 进入半关闭空闲计时的单调时钟偏移(相对 bootTime)
+		halfDur time.Duration // >0 表示已进入半关闭空闲计时,值为先结束方向决定的超时时长
 	)
 	defer func() {
 		if timer != nil {
@@ -348,12 +403,34 @@ func relay(a, b net.Conn, o RelayOpts, target string, port uint16, dl time.Time)
 
 	for done := 0; done < 2; {
 		select {
-		case err := <-res:
+		case r := <-res:
 			done++
-			if done == 1 && err == nil && o.HalfCloseTimeout > 0 {
-				now := time.Now().UnixNano()
+			if done == 1 {
+				if r.err != nil {
+					closeAll()
+					if timer != nil {
+						timer.Stop()
+						timerC = nil
+					}
+					continue
+				}
+				// 上行先结束:等下行用 CloseDownTimeout(长);下行(远程)先结束:等上行用 CloseUpTimeout(短)
+				d := o.CloseUpTimeout
+				if r.isUpstream {
+					d = o.CloseDownTimeout
+				}
+				if d <= 0 {
+					closeAll()
+					if timer != nil {
+						timer.Stop()
+						timerC = nil
+					}
+					continue
+				}
+				halfDur = d
+				now := int64(time.Since(bootTime))
 				halfAt = now
-				wait := o.HalfCloseTimeout
+				wait := halfDur
 				if o.IdleTimeout > 0 {
 					idleRem := min(o.IdleTimeout-time.Duration(now-last.Load()), o.IdleTimeout)
 					if idleRem < wait {
@@ -368,13 +445,13 @@ func relay(a, b net.Conn, o RelayOpts, target string, port uint16, dl time.Time)
 				}
 			}
 		case <-timerC:
-			now := time.Now().UnixNano()
+			now := int64(time.Since(bootTime))
 			lastAt := last.Load()
 			var wait time.Duration
-			if halfAt > 0 {
-				rem := min(o.HalfCloseTimeout-time.Duration(now-max(lastAt, halfAt)), o.HalfCloseTimeout)
+			if halfDur > 0 {
+				rem := min(halfDur-time.Duration(now-max(lastAt, halfAt)), halfDur)
 				if rem <= 0 {
-					debugf("relay half-close timeout (%s): %s <-> %s", o.HalfCloseTimeout, a.RemoteAddr(), b.RemoteAddr())
+					debugf("relay half-close timeout (%s): %s <-> %s", halfDur, a.RemoteAddr(), b.RemoteAddr())
 					closeAll()
 					timerC = nil
 					continue
@@ -430,15 +507,29 @@ func drainPrefixTCP(src, dst net.Conn) (*net.TCPConn, error) {
 }
 
 // relaySplice 在 Linux 上通过 (*net.TCPConn).ReadFrom 触发内核 splice(2) 双向零拷贝转发。
-// 数据全程不经用户态,因此不维护 IdleTimeout,由 TCP KeepAlive、TCP_USER_TIMEOUT 与半关闭活动超时兜底。
-func relaySplice(a, b *net.TCPConn, halfClose time.Duration, closeAll func()) {
+// 数据全程不经用户态,因此不维护 IdleTimeout,由 TCP KeepAlive、TCP_USER_TIMEOUT 与半关闭读超时兜底。
+//
+// 注意(勿加写超时与 LimitedReader 分片):
+//   - 不要在半关闭后给 dst 叠加 SetWriteDeadline: Go 标准库 internal/poll.Splice 在 splicePump
+//     写阻塞阶段若被写超时打断,会直接销毁内核临时 pipe 并丢弃管内残留字节,因此写超时绝不能像读超时那样续期。
+//   - 若为安全刷新写超时而改用 io.LimitedReader 分片调用 ReadFrom,每次分片结束都会归还并重借内核 pipe,
+//     反而拖累正常大流量的零拷贝主路径。
+//   - 真实网络中写阻塞(对端掉线/黑洞)已由自动跟随 KeepAlive 计算的 TCP_USER_TIMEOUT 兜底,
+//     不值得为极端的"对端半关闭后持续回 win=0 零窗口"场景增加复杂度。
+func relaySplice(a, b *net.TCPConn, closeUp, closeDown time.Duration, closeAll func()) {
 	debugf("relay splice: %s <-> %s", a.RemoteAddr(), b.RemoteAddr())
 
 	var (
 		wg   sync.WaitGroup
-		half atomic.Bool // 任一方向已正常 EOF
+		half atomic.Bool // 任一方向已正常 EOF 并进入半关闭阶段
 	)
-	pipe := func(dst, src *net.TCPConn) {
+	pipe := func(dst, src *net.TCPConn, isUpstream bool) {
+		// selfHalf: 对端先结束后,本方向继续读取 src 时的半关闭空闲超时
+		// peerHalf: 本方向先结束后,对向继续读取 dst 时的半关闭空闲超时
+		selfHalf, peerHalf := closeDown, closeUp
+		if isUpstream {
+			selfHalf, peerHalf = closeUp, closeDown
+		}
 		for {
 			n, err := dst.ReadFrom(src)
 			if err == nil {
@@ -446,27 +537,31 @@ func relaySplice(a, b *net.TCPConn, halfClose time.Duration, closeAll func()) {
 			}
 			// 半关闭后的读超时:仅匹配 SetReadDeadline(不误判 TCP_USER_TIMEOUT 的 ETIMEDOUT);
 			// 只要本轮有数据流动(n > 0)就视为活跃并续期,整窗无数据才关闭(实际空闲窗口 [T, 2T))。
-			if halfClose > 0 && errors.Is(err, os.ErrDeadlineExceeded) && half.Load() {
+			if selfHalf > 0 && errors.Is(err, os.ErrDeadlineExceeded) && half.Load() {
 				if n > 0 {
-					_ = src.SetReadDeadline(time.Now().Add(halfClose))
+					_ = src.SetReadDeadline(time.Now().Add(selfHalf))
 					continue
 				}
-				debugf("relay splice half-close timeout (%s): %s <-> %s", halfClose, a.RemoteAddr(), b.RemoteAddr())
+				debugf("relay splice half-close timeout (%s): %s <-> %s", selfHalf, a.RemoteAddr(), b.RemoteAddr())
 			}
 			closeAll()
 			return
 		}
 		_ = dst.CloseWrite()
-		if halfClose > 0 && half.CompareAndSwap(false, true) {
-			_ = dst.SetReadDeadline(time.Now().Add(halfClose)) // 对向 pipe 正在读 dst
+		if half.CompareAndSwap(false, true) {
+			if peerHalf <= 0 {
+				closeAll()
+				return
+			}
+			_ = dst.SetReadDeadline(time.Now().Add(peerHalf)) // 对向 pipe 正在读 dst
 		}
 	}
 
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		pipe(a, b)
+		pipe(a, b, false) // 下行: b(远程) -> a(客户端)
 	}()
-	pipe(b, a)
+	pipe(b, a, true) // 上行: a(客户端) -> b(远程)
 	wg.Wait()
 }

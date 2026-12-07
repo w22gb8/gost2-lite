@@ -11,8 +11,8 @@ import (
 )
 
 const (
-	readBufSize = 4 << 10  // initial size
-	readBufMax  = 32 << 10 // grows up to this while the stream keeps filling it
+	readBufSize = core.Buf4KSize  // 4 KiB pooled initial tier
+	readBufMax  = core.Buf32KSize // 32 KiB pooled bulk tier (2 * 0x3FFF)
 )
 
 // payloadSizeMask is the maximum size of payload in bytes.
@@ -110,43 +110,21 @@ type reader struct {
 	filter   *Filter
 	nextSize int          // >0 means header was already decrypted and consumed by more(): nextSize = size + 1
 	hdr      [2 + 16]byte // scratch for the length record, so r.buf is only needed when a record can't be decrypted in place
-	bufp     *[]byte      // pooled backing array of buf (nil when buf is nil or !freeBuf)
-	freeBuf  bool         // use shared core recBufPools (4K/18K) for r.buf and release once drained or on error
+	bufp     *[]byte      // pooled backing array of buf (nil when buf is nil)
 }
 
-// ensureBuf makes r.buf at least n bytes long.
-// In freeBuf mode it borrows from shared core recBufPools on demand; otherwise it uses ss47 lazy allocation.
+// ensureBuf makes r.buf at least n bytes long by borrowing from shared core recBufPools on demand.
 func (r *reader) ensureBuf(n int) {
 	if len(r.buf) >= n {
 		return
 	}
-	if r.freeBuf {
-		r.releaseBuf()
-		r.buf, r.bufp = core.GetRecBuf(n, true)
-		return
-	}
-	c := 2048
-	for c < n {
-		c <<= 1
-	}
-	// a normal record (<= 16383 bytes + tag) never needs more than that; bigger records can only come
-	// from other implementations, then round up to 4KB instead of doubling
-	if limit := payloadSizeMask + r.Overhead(); n <= limit {
-		if c > limit {
-			c = limit
-		}
-	} else {
-		c = (n + 4095) &^ 4095
-	}
-	r.buf = make([]byte, c)
+	r.releaseBuf()
+	r.buf, r.bufp = core.GetRecBuf(n)
 }
 
-// releaseBuf returns r.buf to the shared core pool when freeBuf mode is enabled.
+// releaseBuf returns r.buf to the shared core pool.
 // Callers must make sure nothing (leftover) still aliases it.
 func (r *reader) releaseBuf() {
-	if !r.freeBuf {
-		return
-	}
 	if r.bufp != nil {
 		core.PutRecBuf(r.bufp)
 		r.bufp = nil
@@ -251,9 +229,7 @@ func (r *reader) readInto(dst []byte) (size int, inDst bool, err error) {
 	r.ensureBuf(size + oh)
 	buf := r.buf[:size+oh]
 	if _, err = io.ReadFull(r.Reader, buf); err != nil {
-		if r.freeBuf {
-			r.releaseBuf()
-		}
+		r.releaseBuf()
 		if err == io.EOF {
 			err = io.ErrUnexpectedEOF
 		}
@@ -262,9 +238,7 @@ func (r *reader) readInto(dst []byte) (size int, inDst bool, err error) {
 	_, err = r.Open(buf[:0], r.nonce, buf, nil)
 	increment(r.nonce)
 	if err != nil {
-		if r.freeBuf {
-			r.releaseBuf()
-		}
+		r.releaseBuf()
 		return 0, false, err
 	}
 	return size, false, nil
@@ -278,9 +252,8 @@ func (r *reader) Read(b []byte) (int, error) {
 		r.leftover = r.leftover[n:]
 		if len(r.leftover) == 0 {
 			r.leftover = nil
-			if r.freeBuf {
-				r.releaseBuf()
-			}
+			r.releaseBuf()
+			n += r.more(b[n:])
 		}
 		return n, nil
 	}
@@ -300,9 +273,7 @@ func (r *reader) Read(b []byte) (int, error) {
 				r.leftover = r.buf[m:n]
 				return m, nil
 			}
-			if r.freeBuf {
-				r.releaseBuf()
-			}
+			r.releaseBuf()
 		}
 		m += r.more(b[m:])
 		return m, nil
@@ -314,7 +285,7 @@ func (r *reader) Read(b []byte) (int, error) {
 // (v1 records are small), cutting the number of Read/Write round trips in a relay loop.
 // Anything unusual (partial record, auth failure, not enough room) is left for the regular path.
 func (r *reader) more(b []byte) (total int) {
-	if len(b) < payloadSizeMask {
+	if len(b) == 0 {
 		return 0
 	}
 	br, ok := r.Reader.(*core.BufReader)
@@ -322,7 +293,7 @@ func (r *reader) more(b []byte) (total int) {
 		return 0
 	}
 	oh := r.Overhead()
-	for len(b) >= payloadSizeMask {
+	for len(b) > 0 {
 		var size int
 		if r.nextSize > 0 {
 			size = r.nextSize - 1
@@ -339,7 +310,7 @@ func (r *reader) more(b []byte) (total int) {
 			size = (int(r.hdr[0])<<8 + int(r.hdr[1])) & payloadSizeMask
 			r.nextSize = size + 1
 		}
-		if size == 0 {
+		if size == 0 || size > len(b) {
 			return
 		}
 		rec, ok := br.Peek(size + oh)
@@ -362,13 +333,11 @@ func (r *reader) more(b []byte) (total int) {
 // there's no more data to write or when an error occurs. Return number of
 // bytes written to w and any error encountered.
 func (r *reader) WriteTo(w io.Writer) (n int64, err error) {
-	if r.freeBuf {
-		defer func() {
-			if len(r.leftover) == 0 {
-				r.releaseBuf()
-			}
-		}()
-	}
+	defer func() {
+		if len(r.leftover) == 0 {
+			r.releaseBuf()
+		}
+	}()
 	// write decrypted bytes left over from previous record
 	for len(r.leftover) > 0 {
 		nw, ew := w.Write(r.leftover)
@@ -421,7 +390,6 @@ type streamConn struct {
 	target            socks.Addr
 	shouldWriteTarget bool // for client
 	isServer          bool
-	freeBuf           bool
 }
 
 func (c *streamConn) initReader() error {
@@ -436,7 +404,6 @@ func (c *streamConn) initReader() error {
 	}
 
 	c.r = newReader(core.NewBufReader(c.Conn, readBufSize, readBufMax), aead)
-	c.r.freeBuf = c.freeBuf
 	c.r.salt = salt
 	if c.isServer {
 		c.r.filter = serverSaltFilter
@@ -583,6 +550,7 @@ func (c *streamConn) InitServer() error {
 
 	target, err := socks.ReadAddr(c.r)
 	if err != nil {
+		c.ReleaseRead()
 		return err
 	}
 	c.target = target
@@ -592,6 +560,18 @@ func (c *streamConn) InitServer() error {
 
 func (c *streamConn) Target() socks.Addr {
 	return c.target
+}
+
+// ReleaseRead returns pooled read buffers (record buffer + BufReader) without locking.
+// Must be called only after all Read calls on this connection have finished.
+func (c *streamConn) ReleaseRead() {
+	if c.r != nil {
+		c.r.leftover = nil
+		c.r.releaseBuf()
+		if br, ok := c.r.Reader.(*core.BufReader); ok {
+			br.Release()
+		}
+	}
 }
 
 func (c *streamConn) Buffered() int {
@@ -617,9 +597,5 @@ func (c *streamConn) ClientFirstWrite() error {
 
 // NewConn wraps a stream-oriented net.Conn with cipher.
 func NewConn(c net.Conn, ciph core.ShadowCipher) core.TCPConn {
-	freeBuf := false
-	if p, ok := ciph.(*cp); ok {
-		freeBuf = p.freeBuf
-	}
-	return &streamConn{Conn: c, ShadowCipher: ciph, shouldWriteTarget: false, freeBuf: freeBuf}
+	return &streamConn{Conn: c, ShadowCipher: ciph, shouldWriteTarget: false}
 }

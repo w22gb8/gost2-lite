@@ -11,15 +11,16 @@ import (
 // RouteDefaults 保存解析后的一组路由级默认参数(命令行与顶层无节点配置合并后的结果)。
 type RouteDefaults struct {
 	Retries        int
-	Timeout        time.Duration
-	Idle           time.Duration
-	HalfClose      time.Duration
-	FirstWriteWait time.Duration
+	Timeout          time.Duration
+	Idle             time.Duration
+	CloseUpTimeout   time.Duration
+	CloseDownTimeout time.Duration
+	FirstWriteWait   time.Duration
 	NoWaitPorts    PortSet
 	Sock           SockOpts
 	Bind           BindOpts
 	Splice         bool
-	FreeBuf        bool
+	Blacklist      string
 }
 
 // RouteConfig 与 gost v2 的 route 结构一致:
@@ -30,12 +31,13 @@ type RouteConfig struct {
 	ChainNodes []string
 	// 拨号失败重试次数(0 表示不重试)
 	Retries *int `json:"retries"`
-	// 建连总超时(入站握手、代理链拨号重试与首包写出共用;<=0 回退到 10s)
+	// 建连总超时(入站握手与代理链拨号重试共用;<=0 回退到 5s)
 	Timeout *Duration `json:"timeout"`
 	// 转发超时与 SS 首包合包参数;0 表示禁用
-	Idle           *Duration `json:"idle"`
-	HalfClose      *Duration `json:"halfclose"`
-	FirstWriteWait *Duration `json:"first_write_wait"`
+	Idle             *Duration `json:"idle"`
+	CloseUpTimeout   *Duration `json:"close_up_timeout"`
+	CloseDownTimeout *Duration `json:"close_down_timeout"`
+	FirstWriteWait   *Duration `json:"first_write_wait"`
 	NoWaitPorts    *PortSet  `json:"nowait_ports"`
 	// TCP 套接字参数
 	KeepAliveIdle *Duration `json:"keepalive_idle"`
@@ -45,11 +47,12 @@ type RouteConfig struct {
 	UserTimeout   *Duration `json:"user_timeout"`
 	// 非 SS 纯 TCP 转发在 Linux 上使用 splice(2) 零拷贝
 	Splice *bool `json:"splice"`
-	// SS 读回退缓冲池化释放开关(AEAD v1 用 4K/18K,SS-2022 用 18K/72K,共用 18K 池)
-	FreeBuf *bool `json:"free_buf"`
-	// 出口:网卡名 / 本机源 IP
-	Interface *string `json:"interface"`
-	LAddr     *string `json:"laddr"`
+	// 出口:网卡名 / 本机源 IP / Linux SO_MARK
+	Interface *string   `json:"interface"`
+	LAddr     *string   `json:"laddr"`
+	Mark      *SockMark `json:"mark"`
+	// 目标 IP/网段黑名单配置文件路径
+	Blacklist *string `json:"blacklist"`
 }
 
 // apply 将 r 中显式设置的字段覆写到 d;skip 非 nil 时跳过对应键(用于避免顶层默认覆盖命令行显式参数)。
@@ -63,8 +66,11 @@ func (r *RouteConfig) apply(d RouteDefaults, skip map[string]bool) RouteDefaults
 	if r.Idle != nil && !skip["idle"] {
 		d.Idle = time.Duration(*r.Idle)
 	}
-	if r.HalfClose != nil && !skip["halfclose"] {
-		d.HalfClose = time.Duration(*r.HalfClose)
+	if r.CloseUpTimeout != nil && !skip["close_up_timeout"] {
+		d.CloseUpTimeout = time.Duration(*r.CloseUpTimeout)
+	}
+	if r.CloseDownTimeout != nil && !skip["close_down_timeout"] {
+		d.CloseDownTimeout = time.Duration(*r.CloseDownTimeout)
 	}
 	if r.FirstWriteWait != nil && !skip["first_write_wait"] {
 		d.FirstWriteWait = time.Duration(*r.FirstWriteWait)
@@ -90,14 +96,17 @@ func (r *RouteConfig) apply(d RouteDefaults, skip map[string]bool) RouteDefaults
 	if r.Splice != nil && !skip["splice"] {
 		d.Splice = *r.Splice
 	}
-	if r.FreeBuf != nil && !skip["free_buf"] {
-		d.FreeBuf = *r.FreeBuf
-	}
 	if r.Interface != nil && !skip["interface"] {
 		d.Bind.Interface = *r.Interface
 	}
 	if r.LAddr != nil && !skip["laddr"] {
 		d.Bind.LAddr = *r.LAddr
+	}
+	if r.Mark != nil && !skip["mark"] {
+		d.Bind.Mark = *r.Mark
+	}
+	if r.Blacklist != nil && !skip["blacklist"] {
+		d.Blacklist = *r.Blacklist
 	}
 	return d
 }
@@ -162,14 +171,39 @@ func (ps *PortSet) UnmarshalJSON(b []byte) error {
 	return nil
 }
 
+// UnmarshalJSON 允许 SockMark 在 JSON 中写整数(如 255)或字符串(如 "0xff"、"255"、"")。
+func (m *SockMark) UnmarshalJSON(b []byte) error {
+	var v any
+	if err := json.Unmarshal(b, &v); err != nil {
+		return err
+	}
+	switch x := v.(type) {
+	case float64:
+		if x < 0 || x > 0xffffffff || x != float64(uint32(x)) {
+			return fmt.Errorf("invalid mark %v", x)
+		}
+		*m = SockMark(uint32(x))
+	case string:
+		parsed, err := parseMark(x)
+		if err != nil {
+			return err
+		}
+		*m = parsed
+	default:
+		return fmt.Errorf("invalid mark %s", b)
+	}
+	return nil
+}
+
 // Config 与 gost v2 的 JSON 配置兼容:
 //   - 顶层存在 ServeNodes/ChainNodes 时视为一条普通 route(其参数不向下继承给 Routes);
-//   - 顶层无节点时,除 debug 外的所有顶层路由参数均作为默认配置向下继承给 Routes;
-//   - debug 始终全局继承。
+//   - 顶层无节点时,除 debug/replay_cap 外的所有顶层路由参数均作为默认配置向下继承给 Routes;
+//   - debug 与 replay_cap 始终全局生效。
 type Config struct {
 	RouteConfig
-	Debug  bool `json:"debug"`
-	Routes []RouteConfig
+	Debug     bool `json:"debug"`
+	ReplayCap *int `json:"replay_cap"`
+	Routes    []RouteConfig
 }
 
 func LoadConfig(path string) (*Config, error) {

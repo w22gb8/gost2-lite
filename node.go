@@ -35,7 +35,7 @@ type Node struct {
 	// ss 相关
 	Method   string
 	Password string
-	FreeBuf  bool // 解析后最终生效的 SS 读回退缓冲释放开关(节点 ?free_buf= 优先于路由/全局 -free_buf)
+	Pad      ssPadConfig // SS-2022 私有可选前 N 帧填充扩展配置(默认关闭,100% 兼容标准 SS-2022)
 	ssClient *core.TCPClient
 }
 
@@ -60,23 +60,24 @@ func normalizeScheme(s string) (string, error) {
 	return "", fmt.Errorf("unsupported scheme %q", s)
 }
 
-// ParseNode 解析节点。没有 scheme 的 ":8080" / "host:1080" 使用 defScheme。
-func ParseNode(raw, defScheme string, defaultFreeBuf bool) (*Node, error) {
+// ParseNode 解析节点,必须显式指定合法协议前缀 (scheme://[user:pass@]host:port...)。
+func ParseNode(raw string) (*Node, error) {
 	s := strings.TrimSpace(raw)
 	if s == "" {
 		return nil, fmt.Errorf("empty node")
 	}
-	if !strings.Contains(s, "://") {
-		s = defScheme + "://" + s
+	rawScheme, _, ok := strings.Cut(s, "://")
+	if !ok {
+		return nil, fmt.Errorf("%q: missing scheme (expected scheme://...)", raw)
+	}
+	scheme, err := normalizeScheme(rawScheme)
+	if err != nil {
+		return nil, fmt.Errorf("%q: %w", raw, err)
 	}
 	s = escapeUserinfo(s)
 	u, err := url.Parse(s)
 	if err != nil {
 		return nil, fmt.Errorf("parse %q: %w", raw, err)
-	}
-	scheme, err := normalizeScheme(u.Scheme)
-	if err != nil {
-		return nil, fmt.Errorf("%q: %w", raw, err)
 	}
 	n := &Node{Raw: raw, Scheme: scheme, Addr: u.Host, User: u.User, Params: u.Query()}
 	if u.Port() == "" {
@@ -88,18 +89,17 @@ func ParseNode(raw, defScheme string, defaultFreeBuf bool) (*Node, error) {
 		if n.Method, n.Password, err = ssCredentials(u.User); err != nil {
 			return nil, fmt.Errorf("%q: %w", raw, err)
 		}
-		n.FreeBuf = defaultFreeBuf
-		if b, ok, err := n.paramBool("free_buf"); err != nil {
+		if n.Pad, err = parseSSPadConfig(n); err != nil {
 			return nil, fmt.Errorf("%q: %w", raw, err)
-		} else if ok {
-			n.FreeBuf = b
 		}
 		// 提前校验加密方法/密码
 		cfg, err := utils.NewClientConfig(n.Method, n.Password)
 		if err != nil {
 			return nil, fmt.Errorf("%q: %w", raw, err)
 		}
-		applySSFreeBuf(cfg.Cipher, n.FreeBuf)
+		if err := applySSPad(cfg.Cipher, n.Pad); err != nil {
+			return nil, fmt.Errorf("%q: %w", raw, err)
+		}
 		c := core.NewTCPClient(cfg)
 		n.ssClient = &c
 		if scheme == "ssc" && n.Params.Get("server") == "" {
@@ -151,13 +151,17 @@ func parseDur(v string) (time.Duration, error) {
 	return time.ParseDuration(v + "s")
 }
 
-// paramDuration 读取查询参数中的时间长度;参数不存在或无法解析时 ok=false。
-func (n *Node) paramDuration(key string) (d time.Duration, ok bool) {
+// paramDuration 读取查询参数中的时间长度:未出现返回 (0, false, nil),非法值返回错误。
+func (n *Node) paramDuration(key string) (time.Duration, bool, error) {
 	if !n.Params.Has(key) {
-		return 0, false
+		return 0, false, nil
 	}
-	d, err := parseDur(n.Params.Get(key))
-	return d, err == nil
+	v := strings.TrimSpace(n.Params.Get(key))
+	d, err := parseDur(v)
+	if err != nil {
+		return 0, false, fmt.Errorf("invalid %s %q: %w", key, v, err)
+	}
+	return d, true, nil
 }
 
 // paramBool 读取布尔查询参数:未出现返回 (false, false, nil);
@@ -180,16 +184,109 @@ func (n *Node) paramBool(keys ...string) (val, ok bool, err error) {
 	return false, false, nil
 }
 
-type ssFreeBufSetter interface {
-	SetFreeBuf(bool)
+const (
+	defaultSSPadChunks = 8
+	defaultSSMinPad    = 64
+	defaultSSMaxPad    = 900
+)
+
+type ssPadConfig struct {
+	Enabled   bool
+	PadChunks int
+	MinPad    int
+	MaxPad    int
 }
 
-func applySSFreeBuf(ciph core.ShadowCipher, freeBuf bool) bool {
-	if p, ok := ciph.(ssFreeBufSetter); ok {
-		p.SetFreeBuf(freeBuf)
-		return true
+// paramInt 读取整数查询参数:未出现返回 (0, false, nil)。
+func (n *Node) paramInt(key string) (int, bool, error) {
+	if !n.Params.Has(key) {
+		return 0, false, nil
 	}
-	return false
+	v := strings.TrimSpace(n.Params.Get(key))
+	i, err := strconv.Atoi(v)
+	if err != nil {
+		return 0, false, fmt.Errorf("invalid %s %q: %w", key, v, err)
+	}
+	return i, true, nil
+}
+
+func parseSSPadConfig(n *Node) (ssPadConfig, error) {
+	extPad, hasExtPad, err := n.paramBool("ext_pad")
+	if err != nil {
+		return ssPadConfig{}, err
+	}
+	padChunks, hasPadChunks, err := n.paramInt("pad_chunks")
+	if err != nil {
+		return ssPadConfig{}, err
+	}
+	minPad, hasMinPad, err := n.paramInt("min_pad")
+	if err != nil {
+		return ssPadConfig{}, err
+	}
+	maxPad, hasMaxPad, err := n.paramInt("max_pad")
+	if err != nil {
+		return ssPadConfig{}, err
+	}
+
+	if !hasExtPad && !hasPadChunks && !hasMinPad && !hasMaxPad {
+		return ssPadConfig{}, nil
+	}
+	if padChunks < 0 || minPad < 0 || maxPad < 0 {
+		return ssPadConfig{}, fmt.Errorf("ss: padding parameters cannot be negative")
+	}
+	if hasExtPad && !extPad {
+		if padChunks > 0 || hasMinPad || hasMaxPad {
+			return ssPadConfig{}, fmt.Errorf("ss: ext_pad=false conflicts with padding parameters")
+		}
+		return ssPadConfig{}, nil
+	}
+	// 开启 ext_pad 且未显式指定 pad_chunks 时,默认填充前 8 个数据帧;
+	// 若显式写 ext_pad=true&pad_chunks=0 则保持 0(仅兼容接收对端填充帧,本端不主动填充)。
+	if extPad && !hasPadChunks {
+		padChunks = defaultSSPadChunks
+	}
+	if padChunks == 0 && (hasMinPad || hasMaxPad) {
+		return ssPadConfig{}, fmt.Errorf("ss: min_pad/max_pad requires pad_chunks > 0")
+	}
+
+	enabled := extPad || padChunks > 0
+	if !enabled {
+		return ssPadConfig{}, nil
+	}
+
+	cfg := ssPadConfig{
+		Enabled:   true,
+		PadChunks: padChunks,
+	}
+	if padChunks > 0 {
+		if !hasMaxPad {
+			maxPad = defaultSSMaxPad
+		}
+		if maxPad == 0 {
+			return ssPadConfig{}, fmt.Errorf("ss: max_pad must be > 0 when pad_chunks > 0")
+		}
+		if !hasMinPad {
+			minPad = min(defaultSSMinPad, maxPad)
+		}
+		cfg.MinPad = minPad
+		cfg.MaxPad = maxPad
+	}
+	return cfg, nil
+}
+
+type ssPadSetter interface {
+	SetPadConfig(enabled bool, padChunks, minPad, maxPad int) error
+}
+
+func applySSPad(ciph core.ShadowCipher, pad ssPadConfig) error {
+	if !pad.Enabled {
+		return nil
+	}
+	p, ok := ciph.(ssPadSetter)
+	if !ok {
+		return fmt.Errorf("ext_pad/pad_chunks is only supported for SS-2022 ciphers")
+	}
+	return p.SetPadConfig(pad.Enabled, pad.PadChunks, pad.MinPad, pad.MaxPad)
 }
 
 // hostPortRe 匹配 '@' 之后的 "host:port[/path][?query]" 部分(host 可为空或 [IPv6])。

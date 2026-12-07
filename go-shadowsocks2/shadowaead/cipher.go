@@ -22,13 +22,6 @@ type cp struct {
 	psk      []byte
 	meta     core.MetaCipher
 	makeAEAD func([]byte) (cipher.AEAD, error)
-	freeBuf  bool
-}
-
-// SetFreeBuf configures shared sync.Pool recycling (4K/18K) for AEAD v1 reader record buffers on this cipher.
-// Must be called during initialization before handling connections.
-func (a *cp) SetFreeBuf(enabled bool) {
-	a.freeBuf = enabled
 }
 
 func hkdfSHA1(secret, salt, info, outkey []byte) {

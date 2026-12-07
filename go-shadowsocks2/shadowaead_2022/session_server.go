@@ -65,8 +65,8 @@ func (s *ServerSession) ValidatePacket(packetID uint64) error {
 	defer s.mu.Unlock()
 
 	if !s.replayFilter.Validate(packetID) {
-		// Check if it's too old or a replay
-		if packetID+s.replayFilter.windowSize < s.replayFilter.maxPacketID {
+		// Check if it's too old or a replay (subtraction avoids uint64 overflow)
+		if packetID < s.replayFilter.maxPacketID && s.replayFilter.maxPacketID-packetID >= s.replayFilter.windowSize {
 			return ErrPacketTooOld
 		}
 		return ErrReplayPacket
@@ -103,9 +103,7 @@ func (s *ServerSession) GetNextPacketID() uint64 {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	pid := s.packetID.Load()
-	s.packetID.Add(1)
-	return pid
+	return s.packetID.Add(1) - 1
 }
 
 func (s *ServerSession) Key() []byte {

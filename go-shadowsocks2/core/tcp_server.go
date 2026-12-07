@@ -58,11 +58,24 @@ func (c *tcpServerConn) Target() socks.Addr {
 	return c.core.Target()
 }
 
+func (c *tcpServerConn) ReleaseRead() {
+	if rr, ok := c.core.(interface{ ReleaseRead() }); ok {
+		rr.ReleaseRead()
+	}
+}
+
 func (c *tcpServerConn) Buffered() int {
 	if bc, ok := c.core.(interface{ Buffered() int }); ok {
 		return bc.Buffered()
 	}
 	return 0
+}
+
+func (c *tcpServerConn) LargeReadBuf() bool {
+	if lr, ok := c.core.(interface{ LargeReadBuf() bool }); ok {
+		return lr.LargeReadBuf()
+	}
+	return false
 }
 
 func (c *tcpServerConn) doInit() {

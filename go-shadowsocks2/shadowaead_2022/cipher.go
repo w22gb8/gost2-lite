@@ -2,6 +2,8 @@ package shadowaead2022
 
 import (
 	"crypto/cipher"
+	"errors"
+	"fmt"
 	"net"
 	"strings"
 	"time"
@@ -21,13 +23,41 @@ type cp struct {
 	psk      [][]byte
 	meta     core.MetaCipher
 	makeAEAD func(key []byte) (cipher.AEAD, error)
-	freeBuf  bool
+	padCfg   PadConfig
 }
 
-// SetFreeBuf configures shared sync.Pool recycling (18K/72K) for SS-2022 reader record buffers on this cipher.
+// SetPadConfig configures the private optional early-chunk padding extension (0x8000 length flag).
 // Must be called during initialization before handling connections.
-func (a *cp) SetFreeBuf(enabled bool) {
-	a.freeBuf = enabled
+// Leaving enabled=false and padChunks=0 keeps 100% standard SIP022 compatibility.
+func (a *cp) SetPadConfig(enabled bool, padChunks, minPad, maxPad int) error {
+	if !enabled && padChunks == 0 {
+		a.padCfg = PadConfig{}
+		return nil
+	}
+	if !enabled && padChunks > 0 {
+		return errors.New("ss2022: ext_pad cannot be false when pad_chunks > 0")
+	}
+	if padChunks < 0 || minPad < 0 || maxPad < 0 {
+		return errors.New("ss2022: padding parameters cannot be negative")
+	}
+	if padChunks > 0 {
+		if maxPad == 0 {
+			return errors.New("ss2022: max_pad must be > 0 when pad_chunks > 0")
+		}
+		if maxPad > MaxExtPadLength {
+			return fmt.Errorf("ss2022: max_pad (%d) exceeds limit %d", maxPad, MaxExtPadLength)
+		}
+		if minPad > maxPad {
+			return fmt.Errorf("ss2022: min_pad (%d) cannot exceed max_pad (%d)", minPad, maxPad)
+		}
+	}
+	a.padCfg = PadConfig{
+		Enabled:   true,
+		PadChunks: padChunks,
+		MinPad:    minPad,
+		MaxPad:    maxPad,
+	}
+	return nil
 }
 
 func (a *cp) SaltSize() int {

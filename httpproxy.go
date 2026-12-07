@@ -279,19 +279,26 @@ func (h *httpHandler) serve(conn net.Conn, br *bufio.Reader, req *httpReq, dl ti
 		if err != nil {
 			debugf("http CONNECT %s -> %s: %v", conn.RemoteAddr(), target, err)
 			replyDeadline(conn, dl, h.chain.Timeout)
-			writeResp(conn, 502, "Bad Gateway", true)
+			if errors.Is(err, errBlacklisted) {
+				writeResp(conn, 403, "Forbidden", true)
+			} else {
+				writeResp(conn, 502, "Bad Gateway", true)
+			}
 			return
 		}
+		conn.SetDeadline(time.Time{})
 		if _, err := conn.Write(httpConnectOK); err != nil {
 			rc.Close()
+			releaseRead(rc)
 			return
 		}
 		if err := flushBuffered(rc, br); err != nil {
 			rc.Close()
+			releaseRead(rc)
 			return
 		}
 		debugf("http CONNECT %s <-> %s", conn.RemoteAddr(), target)
-		relay(conn, rc, h.opts, target, port, dl)
+		relay(conn, rc, h.opts, target, port)
 		return
 	}
 
@@ -315,7 +322,11 @@ func (h *httpHandler) serve(conn net.Conn, br *bufio.Reader, req *httpReq, dl ti
 	if err != nil {
 		debugf("http %s %s -> %s: %v", req.method, req.target, dest, err)
 		replyDeadline(conn, dl, h.chain.Timeout)
-		writeResp(conn, 502, "Bad Gateway", true)
+		if errors.Is(err, errBlacklisted) {
+			writeResp(conn, 403, "Forbidden", true)
+		} else {
+			writeResp(conn, 502, "Bad Gateway", true)
+		}
 		return
 	}
 	var extra []byte
@@ -325,6 +336,7 @@ func (h *httpHandler) serve(conn net.Conn, br *bufio.Reader, req *httpReq, dl ti
 	head := buildForwardHead(req, authority, path, proxy, extra)
 	if _, err := rc.Write(head); err != nil {
 		rc.Close()
+		releaseRead(rc)
 		return
 	}
 	mode := "tunnel"
@@ -333,7 +345,7 @@ func (h *httpHandler) serve(conn net.Conn, br *bufio.Reader, req *httpReq, dl ti
 	}
 	debugf("http forward %s %s %s <-> %s [%s]", req.method, req.target, conn.RemoteAddr(), dest, mode)
 	// 请求带 Connection: close,后续请求体/响应都按字节流原样转发(head 已写出,不会触发首包等待)
-	relay(conn, rc, h.opts, dest, 0, dl)
+	relay(conn, rc, h.opts, dest, 0)
 }
 
 // forwardTarget 解析非 CONNECT 请求的目标:

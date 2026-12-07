@@ -48,9 +48,7 @@ func NewClientSession(clientAddr netip.AddrPort, target socks.Addr) *ClientSessi
 // GetNextPacketID returns the next packet ID and increments the counter.
 // Thread-safe: can be called concurrently.
 func (s *ClientSession) GetNextPacketID() uint64 {
-	pid := s.packetID.Load()
-	s.packetID.Add(1)
-	return pid
+	return s.packetID.Add(1) - 1
 }
 
 func (s *ClientSession) ClientAddr() netip.AddrPort {

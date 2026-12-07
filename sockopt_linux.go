@@ -3,6 +3,7 @@
 package main
 
 import (
+	"log"
 	"math"
 	"net"
 	"syscall"
@@ -28,7 +29,7 @@ func setTCPUserTimeout(tc *net.TCPConn, d time.Duration) {
 	}
 	_ = rc.Control(func(fd uintptr) {
 		if err := syscall.SetsockoptInt(int(fd), syscall.IPPROTO_TCP, tcpUserTimeout, int(ms)); err != nil {
-			debugf("TCP_USER_TIMEOUT %s: %v", d, err)
+			log.Printf("TCP_USER_TIMEOUT %s: %v", d, err)
 		}
 	})
 }

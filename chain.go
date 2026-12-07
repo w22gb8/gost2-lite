@@ -9,6 +9,7 @@ import (
 	"net/netip"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/go-gost/go-shadowsocks2/core"
@@ -18,14 +19,17 @@ import (
 // Chain 是一条代理链: local -> Hops[0] -> Hops[1] -> ... -> target
 // 没有 hop 时为 TCP 直连。支持的 hop:socks5、ss、http(CONNECT/转发)、tcp(纯 TCP 转发节点)。
 type Chain struct {
-	Hops    []*Node
-	Retries int
-	Timeout time.Duration
-	Sock    SockOpts // 作用于链路主动拨出的连接
-	Bind    BindOpts // 出口网卡 / 本机源 IP
+	Hops      []*Node
+	Retries   int
+	Timeout   time.Duration
+	Sock      SockOpts      // 作用于链路主动拨出的连接
+	Bind      BindOpts      // 出口网卡 / 本机源 IP
+	bindCache *parsedBind   // 启动时预解析并缓存的最终生效出口设置(含第一跳 -F 覆写)
+	Blacklist *IPBlacklist  // 目标 IP/网段黑名单(nil 表示未配置,完全走原有连接方式)
+	resolver  *net.Resolver // 可选自定义解析器(默认 nil 使用 net.DefaultResolver,供单测注入)
 }
 
-// bindOpts 返回实际生效的出口设置:第一跳节点上的 ?interface= ?laddr= 优先于服务级设置
+// bindOpts 返回实际生效的出口设置:第一跳节点上的 ?interface= ?laddr= ?mark= 优先于服务级设置
 // (只有第一跳是由本机直接拨号的,其他跳上的该参数无意义,被忽略)。
 func (c *Chain) bindOpts() BindOpts {
 	b := c.Bind
@@ -35,16 +39,32 @@ func (c *Chain) bindOpts() BindOpts {
 			b.Interface = h.Params.Get("interface")
 		}
 		if h.Params.Has("laddr") {
-			b.LAddr = h.Params.Get("laddr")
+			b.LAddr = joinParamValues(h.Params["laddr"])
+		}
+		if h.Params.Has("mark") {
+			if m, err := parseMark(h.Params.Get("mark")); err == nil {
+				b.Mark = m
+			}
 		}
 	}
 	return b
 }
 
-func NewChain(nodes []string, retries int, defaultFreeBuf bool) (*Chain, error) {
+// prepareBind 在服务启动时校验并缓存最终生效的出口设置(含第一跳 -F 的 ?interface=/?laddr=/?mark=),
+// 避免每次拨号或重试重复解析 laddr 与查询 IPv6 zone 网卡索引。
+func (c *Chain) prepareBind() error {
+	b := c.bindOpts()
+	if err := b.validate(); err != nil {
+		return err
+	}
+	c.bindCache = b.cached
+	return nil
+}
+
+func NewChain(nodes []string, retries int) (*Chain, error) {
 	c := &Chain{Retries: retries, Sock: defaultSockOpts}
 	for _, s := range nodes {
-		n, err := ParseNode(s, "socks5", defaultFreeBuf)
+		n, err := ParseNode(s)
 		if err != nil {
 			return nil, err
 		}
@@ -53,8 +73,22 @@ func NewChain(nodes []string, retries int, defaultFreeBuf bool) (*Chain, error) 
 		default:
 			return nil, fmt.Errorf("%q: %s cannot be used as a forward (-F) node", s, n.Scheme)
 		}
-		if n.Scheme == "ss" {
-			debugf("ss free_buf (forward %s, %s): %v", n.Addr, n.Method, n.FreeBuf)
+		if n.Params.Has("blacklist") {
+			return nil, fmt.Errorf("%q: blacklist is only supported on listen (-L) nodes or globally, not on forward (-F) nodes", s)
+		}
+		if n.Params.Has("laddr") {
+			if _, _, err := parseLAddrs(joinParamValues(n.Params["laddr"])); err != nil {
+				return nil, fmt.Errorf("%q: %w", s, err)
+			}
+		}
+		if n.Params.Has("mark") {
+			if _, err := parseMark(n.Params.Get("mark")); err != nil {
+				return nil, fmt.Errorf("%q: %w", s, err)
+			}
+		}
+		if n.Scheme == "ss" && n.Pad.Enabled {
+			debugf("ss2022 ext_pad (forward %s, %s): chunks=%d pad=%d..%d",
+				n.Addr, n.Method, n.Pad.PadChunks, n.Pad.MinPad, n.Pad.MaxPad)
 		}
 		c.Hops = append(c.Hops, n)
 	}
@@ -71,7 +105,7 @@ func (c *Chain) lastIsForwardProxy() bool {
 }
 
 // Dial 通过整条链建立到 addr 的隧道。
-// 返回的连接保留建连截止时间(来自 ctx.Deadline 或 c.Timeout),待上层完成建连回写后由 relay 统一清零。
+// 多跳握手期间使用建连截止时间(来自 ctx.Deadline 或 c.Timeout),建连成功后自动清零。
 func (c *Chain) Dial(ctx context.Context, addr string) (net.Conn, error) {
 	conn, _, err := c.dial(ctx, addr, false)
 	return conn, err
@@ -95,6 +129,16 @@ func (c *Chain) dial(ctx context.Context, addr string, forward bool) (net.Conn, 
 		defer cancel()
 	}
 
+	// 有上游跳时仅校验 IP 字面量、不做本地 DNS 解析(防止 DNS 泄露与污染,由出口节点负责解析拦截);
+	// 直连时此步也充当 IP 字面量的零 FD 快速拦截,域名则在 dialOnce 的 Dialer.Control 中校验。
+	var bl *IPBlacklist
+	if !c.Blacklist.Empty() {
+		bl = c.Blacklist
+		if err := checkLiteralBlacklist(bl, addr); err != nil {
+			return nil, nil, err
+		}
+	}
+
 	var err error
 	attempts := max(c.Retries, 0) + 1
 	for i := 0; i < attempts; i++ {
@@ -104,62 +148,94 @@ func (c *Chain) dial(ctx context.Context, addr string, forward bool) (net.Conn, 
 			}
 			break
 		}
-		//if time.Until(dl) <= 0 {
-		//	if err == nil {
-		//		err = context.DeadlineExceeded
-		//	}
-		//	break
-		//}
-		var conn net.Conn
-		var proxy *Node
-		if conn, proxy, err = c.dialOnce(ctx, dl, addr, forward); err == nil {
+		var (
+			conn        net.Conn
+			proxy       *Node
+			blockedOnly bool
+		)
+		if conn, proxy, blockedOnly, err = c.dialOnce(ctx, dl, addr, bl, forward); err == nil {
 			return conn, proxy, nil
 		}
 		debugf("dial %s attempt %d/%d: %v", addr, i+1, attempts, err)
+		if blockedOnly {
+			break
+		}
 	}
 	return nil, nil, err
 }
 
-func (c *Chain) dialOnce(ctx context.Context, dl time.Time, addr string, forward bool) (conn net.Conn, proxy *Node, err error) {
+func (c *Chain) dialOnce(ctx context.Context, dl time.Time, addr string, bl *IPBlacklist, forward bool) (conn net.Conn, proxy *Node, blockedOnly bool, err error) {
+	d := &net.Dialer{
+		KeepAliveConfig: c.Sock.keepAliveConfig(),
+		Resolver:        c.resolver,
+	}
 	first := addr
 	if len(c.Hops) > 0 {
 		first = c.Hops[0].Addr
 	}
-	d := &net.Dialer{KeepAliveConfig: c.Sock.keepAliveConfig()}
-	if err = c.bindOpts().configure(d); err != nil {
-		return nil, nil, err
+	pb := c.bindCache
+	if pb == nil {
+		if pb, err = c.bindOpts().resolve(); err != nil {
+			return nil, nil, false, err
+		}
 	}
-	conn, err = d.DialContext(ctx, "tcp", first)
+	network, err := pb.configureDialer(d, first)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, false, err
+	}
+	// 仅直连目标(无 -F 上游跳)时将黑名单挂入 Dialer.Control(包在最外层):
+	// 运行期在 connect(2) 前严格按序执行: 黑名单校验 -> SO_BINDTODEVICE -> SO_MARK -> 选择性 Bind,
+	// 既保留 Go 原生 Happy Eyeballs 并发竞速与 RFC 6724 排序,又不误拦 -F 跳点地址。
+	var allowedTried atomic.Bool
+	directBL := len(c.Hops) == 0 && !bl.Empty()
+	if directBL {
+		wrapBlacklistControl(d, bl, &allowedTried)
+	}
+	conn, err = d.DialContext(ctx, network, first)
+	if err != nil {
+		if directBL && errors.Is(err, errBlacklisted) {
+			if !allowedTried.Load() {
+				return nil, nil, true, err
+			}
+			// 至少有一个允许 IP 已尝试建连但失败,避免 Go 返回首个黑名单错误导致误判为纯黑名单拒绝
+			err = fmt.Errorf("dial %s: all allowed IPs failed (some resolved IPs blocked)", addr)
+		}
+		return nil, nil, false, err
 	}
 	c.Sock.apply(conn)
 	raw := conn
+	cur := conn
 	defer func() {
 		if err != nil {
 			raw.Close()
+			releaseRead(cur)
 		}
 	}()
-	if err = raw.SetDeadline(dl); err != nil {
-		return nil, nil, err
-	}
-
 	end := len(c.Hops)
 	if forward && c.lastIsForwardProxy() {
 		end--
 		proxy = c.Hops[end]
 	}
-	for i := 0; i < end; i++ {
-		hop := c.Hops[i]
-		next := addr
-		if i+1 < len(c.Hops) {
-			next = c.Hops[i+1].Addr
+	if end > 0 {
+		if err = raw.SetDeadline(dl); err != nil {
+			return nil, nil, false, err
 		}
-		if conn, err = hop.connect(conn, next); err != nil {
-			return nil, nil, fmt.Errorf("hop %d (%s): %w", i+1, hop, err)
+		for i := 0; i < end; i++ {
+			hop := c.Hops[i]
+			next := addr
+			if i+1 < len(c.Hops) {
+				next = c.Hops[i+1].Addr
+			}
+			if conn, err = hop.connect(conn, next); err != nil {
+				return nil, nil, false, fmt.Errorf("hop %d (%s): %w", i+1, hop, err)
+			}
+			cur = conn
+		}
+		if err = raw.SetDeadline(time.Time{}); err != nil {
+			return nil, nil, false, err
 		}
 	}
-	return conn, proxy, nil
+	return conn, proxy, false, nil
 }
 
 func (n *Node) String() string { return n.Scheme + "://" + n.Addr }
@@ -250,6 +326,19 @@ func (c *socksPrefixConn) CloseWrite() error {
 		return cw.CloseWrite()
 	}
 	return errors.New("half-close not supported")
+}
+
+func (c *socksPrefixConn) ReleaseRead() {
+	if rr, ok := c.Conn.(readReleaser); ok {
+		rr.ReleaseRead()
+	}
+}
+
+func (c *socksPrefixConn) LargeReadBuf() bool {
+	if lr, ok := c.Conn.(largeReadBufer); ok {
+		return lr.LargeReadBuf()
+	}
+	return false
 }
 
 // parseIPLiteral 先用廉价检查排除明显的域名:netip.ParseAddr 解析失败时会分配错误对象。
