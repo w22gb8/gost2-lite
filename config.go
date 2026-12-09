@@ -15,6 +15,7 @@ type RouteDefaults struct {
 	Idle             time.Duration
 	CloseUpTimeout   time.Duration
 	CloseDownTimeout time.Duration
+	ErrorClose       bool
 	FirstWriteWait   time.Duration
 	NoWaitPorts    PortSet
 	Sock           SockOpts
@@ -37,6 +38,8 @@ type RouteConfig struct {
 	Idle             *Duration `json:"idle"`
 	CloseUpTimeout   *Duration `json:"close_up_timeout"`
 	CloseDownTimeout *Duration `json:"close_down_timeout"`
+	ErrorClose       *bool     `json:"error_close"`
+	ErrorCloseHyphen *bool     `json:"error-close"`
 	FirstWriteWait   *Duration `json:"first_write_wait"`
 	NoWaitPorts    *PortSet  `json:"nowait_ports"`
 	// TCP 套接字参数
@@ -71,6 +74,13 @@ func (r *RouteConfig) apply(d RouteDefaults, skip map[string]bool) RouteDefaults
 	}
 	if r.CloseDownTimeout != nil && !skip["close_down_timeout"] {
 		d.CloseDownTimeout = time.Duration(*r.CloseDownTimeout)
+	}
+	if !skip["error-close"] {
+		if r.ErrorClose != nil {
+			d.ErrorClose = *r.ErrorClose
+		} else if r.ErrorCloseHyphen != nil {
+			d.ErrorClose = *r.ErrorCloseHyphen
+		}
 	}
 	if r.FirstWriteWait != nil && !skip["first_write_wait"] {
 		d.FirstWriteWait = time.Duration(*r.FirstWriteWait)

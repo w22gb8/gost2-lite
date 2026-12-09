@@ -3,6 +3,7 @@
 package main
 
 import (
+	"errors"
 	"log"
 	"math"
 	"net"
@@ -32,4 +33,12 @@ func setTCPUserTimeout(tc *net.TCPConn, d time.Duration) {
 			log.Printf("TCP_USER_TIMEOUT %s: %v", d, err)
 		}
 	})
+}
+
+func isBrokenPipe(err error) bool {
+	return errors.Is(err, syscall.EPIPE)
+}
+
+func isConnReset(err error) bool {
+	return errors.Is(err, syscall.ECONNRESET)
 }

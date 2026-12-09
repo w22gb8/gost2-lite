@@ -59,6 +59,11 @@ func NewService(n *Node, base *Chain, opts RelayOpts, sock SockOpts) (*Service, 
 	} else if ok {
 		opts.CloseDownTimeout = d
 	}
+	if b, ok, err := n.paramBool("error_close", "error-close"); err != nil {
+		return nil, fmt.Errorf("%q: %w", n.Raw, err)
+	} else if ok {
+		opts.ErrorClose = b
+	}
 	if b, ok, err := n.paramBool("splice"); err != nil {
 		return nil, fmt.Errorf("%q: %w", n.Raw, err)
 	} else if ok {

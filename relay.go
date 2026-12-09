@@ -116,6 +116,8 @@ type RelayOpts struct {
 	CloseUpTimeout time.Duration
 	// CloseDownTimeout:上行(客户端→远程)先结束后,等待下行(远程→客户端)结束的空闲超时(<=0 立即强制关闭两侧)。
 	CloseDownTimeout time.Duration
+	// ErrorClose:为 true 时任意一方出错直接强制关闭两侧不等待;为 false 时对远端写错/支持半关闭的读错保留 CloseUpTimeout。
+	ErrorClose bool
 	// FirstWriteWait:SS 首包合并等待客户端数据的最长时间;<=0 表示不等待直接写出握手头。
 	FirstWriteWait time.Duration
 	// NoWaitPorts:命中这些目标 TCP 端口时,SS 首包不等待客户端数据直接写出握手头。
@@ -219,9 +221,25 @@ func touchLast(last *atomic.Int64) {
 	}
 }
 
+// writeSideError 标记"写目的端失败"(区别于读源端失败),用于决定出错后是否保留反方向半关闭超时。
+type writeSideError struct{ error }
+
+func (e writeSideError) Unwrap() error { return e.error }
+
+func isWriteSideError(err error) bool {
+	var wse writeSideError
+	return errors.As(err, &wse)
+}
+
 // copyActive 单向拷贝,写活跃时按 100ms 节流刷新单调时间戳 last(用于 idle / 半关闭超时判断)。
-// 源端正常 EOF 返回 nil。
+// 源端正常 EOF 返回 nil;写目的端失败包装为 writeSideError。
 func copyActive(dst, src net.Conn, last *atomic.Int64) error {
+	_, err := copyActiveTracked(dst, src, last)
+	return err
+}
+
+// copyActiveTracked 在 copyActive 基础上额外报告是否已向 dst 成功写出过字节。
+func copyActiveTracked(dst, src net.Conn, last *atomic.Int64) (wrote bool, err error) {
 	bp := core.GetBuf4K()
 	tier := copyTier4K
 	defer func() {
@@ -235,13 +253,14 @@ func copyActive(dst, src net.Conn, last *atomic.Int64) error {
 		if n > 0 {
 			w, werr := dst.Write(buf[:n])
 			if w > 0 {
+				wrote = true
 				touchLast(last)
 			}
 			if werr != nil {
-				return werr
+				return wrote, writeSideError{werr}
 			}
 			if w < n {
-				return io.ErrShortWrite
+				return wrote, writeSideError{io.ErrShortWrite}
 			}
 			switch {
 			case tier < copyTier72K && largeSrc != nil && largeSrc.LargeReadBuf():
@@ -265,9 +284,9 @@ func copyActive(dst, src net.Conn, last *atomic.Int64) error {
 		}
 		if rerr != nil {
 			if rerr == io.EOF {
-				return nil
+				return wrote, nil
 			}
-			return rerr
+			return wrote, rerr
 		}
 	}
 }
@@ -279,13 +298,6 @@ func replyDeadline(conn net.Conn, dl time.Time, timeout time.Duration) {
 	}
 }
 
-// relay 在 a、b 之间双向转发。
-//
-//   - 某一方向读到 EOF:对目标侧执行 CloseWrite(半关闭)并按方向进入半关闭空闲计时:
-//     上行(a→b)先结束用 CloseDownTimeout,下行(b→a)先结束用 CloseUpTimeout(<=0 则立即关闭两侧)。
-//   - 双向 IdleTimeout 内均无读写:关闭两侧。
-//   - 任一方向出错(非 EOF):立即关闭两侧。
-//
 // coalesceFirstWrite 在启动并发双向转发前,单协程尝试读取客户端首包并与上游 SS 握手头合并发送。
 //   - wait <= 0 时跳过等待,立即发出纯头(全局关闭等待或命中 NoWaitPorts)。
 //   - a 为原生 TCP 连接且 wait > 0:短暂等待首包(最多 wait),收到即合并写出;超时或 0 字节半关闭(EOF)补发纯头后继续转发。
@@ -330,6 +342,16 @@ func coalesceFirstWrite(a net.Conn, b firstWriter, wait time.Duration) bool {
 	return b.FirstWrite() == nil
 }
 
+// relay 在 a、b 之间双向转发。
+//
+//   - 某一方向读到 EOF:对目标侧执行 CloseWrite(半关闭)并按方向进入半关闭空闲计时:
+//     上行(a→b)先结束用 CloseDownTimeout,下行(b→a)先结束用 CloseUpTimeout(<=0 则立即关闭两侧)。
+//   - 双向 IdleTimeout 内均无读写:关闭两侧。
+//   - 仅两类远端/目标侧异常改走短超时 CloseUpTimeout(且 ErrorClose=false、CloseUpTimeout>0),让已发出响应尽量送达:
+//     1) 上行写远端失败(如目标提前响应后关闭/RST,下行仍在读缓冲内响应);
+//     2) 下行直连目标在已转发响应后遇到 ECONNRESET 且已对客户端成功 CloseWrite(先发 FIN 避免直接 Close 触发内核 RST 冲掉已写响应;
+//        AEAD 认证失败、-F 加密隧道异常或零响应崩溃均直接强关)。
+//   - 其余错误(读/写客户端失败等):立即关闭两侧。
 func relay(a, b net.Conn, o RelayOpts, target string, port uint16) {
 	closeAll := sync.OnceFunc(func() { a.Close(); b.Close() })
 	defer closeAll()
@@ -358,29 +380,40 @@ func relay(a, b net.Conn, o RelayOpts, target string, port uint16) {
 		if err != nil {
 			return
 		}
-		relaySplice(aTCP, bTCP, o.CloseUpTimeout, o.CloseDownTimeout, closeAll)
+		relaySplice(aTCP, bTCP, o.CloseUpTimeout, o.CloseDownTimeout, o.ErrorClose, closeAll)
 		return
 	}
 
 	var last atomic.Int64
 	last.Store(int64(time.Since(bootTime)))
+	var forced atomic.Bool
+	forceClose := func() {
+		forced.Store(true)
+		closeAll()
+	}
 
 	type copyResult struct {
 		isUpstream bool // true: a(客户端)→b(远程/目标); false: b(远程/目标)→a(客户端)
 		err        error
+		halfClosed bool // 下行读远端出错时是否已成功对客户端 CloseWrite
 	}
 	res := make(chan copyResult, 2)
 	cp := func(dst, src net.Conn, isUpstream bool) {
-		err := copyActive(dst, src, &last)
+		wrote, err := copyActiveTracked(dst, src, &last)
 		releaseRead(src)
+		var halfClosed bool
 		if err == nil {
 			if cw, ok := dst.(closeWriter); ok {
 				_ = cw.CloseWrite()
 			}
-		} else {
-			closeAll()
+		} else if !o.ErrorClose && o.CloseUpTimeout > 0 && !isUpstream && wrote && !isWriteSideError(err) && !isTunnelConn(src) && isConnReset(err) && !forced.Load() {
+			// 下行直连目标在已转发响应后遇到 ECONNRESET 且未触发强关时,若客户端支持 CloseWrite,
+			// 先发 FIN 让客户端无损读完已写入数据;AEAD 认证失败、加密隧道掉线或零响应崩溃直接强关。
+			if cw, ok := dst.(closeWriter); ok && cw.CloseWrite() == nil {
+				halfClosed = true
+			}
 		}
-		res <- copyResult{isUpstream: isUpstream, err: err}
+		res <- copyResult{isUpstream: isUpstream, err: err, halfClosed: halfClosed}
 	}
 	go cp(b, a, true)
 	go cp(a, b, false)
@@ -400,32 +433,40 @@ func relay(a, b net.Conn, o RelayOpts, target string, port uint16) {
 		timer = time.NewTimer(o.IdleTimeout)
 		timerC = timer.C
 	}
+	stopTimer := func() {
+		if timer != nil {
+			timer.Stop()
+			timerC = nil
+		}
+	}
 
 	for done := 0; done < 2; {
 		select {
 		case r := <-res:
 			done++
-			if done == 1 {
-				if r.err != nil {
-					closeAll()
-					if timer != nil {
-						timer.Stop()
-						timerC = nil
-					}
+			if done == 1 && !forced.Load() {
+				keepHalfClose := !o.ErrorClose && r.err != nil && ((r.isUpstream && isWriteSideError(r.err)) || (!r.isUpstream && r.halfClosed))
+				if r.err != nil && !keepHalfClose {
+					forceClose()
+					stopTimer()
 					continue
 				}
-				// 上行先结束:等下行用 CloseDownTimeout(长);下行(远程)先结束:等上行用 CloseUpTimeout(短)
+				// 正常上行先结束:等下行用 CloseDownTimeout(长);下行先结束或远端侧异常保活:用 CloseUpTimeout(短)
 				d := o.CloseUpTimeout
-				if r.isUpstream {
+				if r.isUpstream && r.err == nil {
 					d = o.CloseDownTimeout
 				}
 				if d <= 0 {
-					closeAll()
-					if timer != nil {
-						timer.Stop()
-						timerC = nil
-					}
+					forceClose()
+					stopTimer()
 					continue
+				}
+				if keepHalfClose {
+					if r.isUpstream {
+						debugf("relay upstream write err (%v), keep downstream for %s: %s <-> %s", r.err, d, a.RemoteAddr(), b.RemoteAddr())
+					} else {
+						debugf("relay downstream read err (%v) after CloseWrite, wait upstream for %s: %s <-> %s", r.err, d, a.RemoteAddr(), b.RemoteAddr())
+					}
 				}
 				halfDur = d
 				now := int64(time.Since(bootTime))
@@ -433,8 +474,13 @@ func relay(a, b net.Conn, o RelayOpts, target string, port uint16) {
 				wait := halfDur
 				if o.IdleTimeout > 0 {
 					idleRem := min(o.IdleTimeout-time.Duration(now-last.Load()), o.IdleTimeout)
+					if idleRem <= 0 {
+						forceClose()
+						stopTimer()
+						continue
+					}
 					if idleRem < wait {
-						wait = max(idleRem, 0)
+						wait = idleRem
 					}
 				}
 				if timer == nil {
@@ -452,7 +498,7 @@ func relay(a, b net.Conn, o RelayOpts, target string, port uint16) {
 				rem := min(halfDur-time.Duration(now-max(lastAt, halfAt)), halfDur)
 				if rem <= 0 {
 					debugf("relay half-close timeout (%s): %s <-> %s", halfDur, a.RemoteAddr(), b.RemoteAddr())
-					closeAll()
+					forceClose()
 					timerC = nil
 					continue
 				}
@@ -462,7 +508,7 @@ func relay(a, b net.Conn, o RelayOpts, target string, port uint16) {
 				rem := min(o.IdleTimeout-time.Duration(now-lastAt), o.IdleTimeout)
 				if rem <= 0 {
 					debugf("relay idle timeout (%s): %s <-> %s", o.IdleTimeout, a.RemoteAddr(), b.RemoteAddr())
-					closeAll()
+					forceClose()
 					timerC = nil
 					continue
 				}
@@ -473,6 +519,19 @@ func relay(a, b net.Conn, o RelayOpts, target string, port uint16) {
 			timer.Reset(wait)
 		}
 	}
+}
+
+// isTunnelConn 判断连接是否为加密代理隧道(-F ss 经 layer() 包装的 *halfConn, 或外层再套 *socksPrefixConn)。
+func isTunnelConn(c net.Conn) bool {
+	for {
+		p, ok := c.(*socksPrefixConn)
+		if !ok {
+			break
+		}
+		c = p.Conn
+	}
+	_, ok := c.(*halfConn)
+	return ok
 }
 
 // underlyingTCP 剥离外层 *socksPrefixConn,若最内层是原生 *net.TCPConn 则返回它,否则返回 nil。
@@ -516,12 +575,13 @@ func drainPrefixTCP(src, dst net.Conn) (*net.TCPConn, error) {
 //     反而拖累正常大流量的零拷贝主路径。
 //   - 真实网络中写阻塞(对端掉线/黑洞)已由自动跟随 KeepAlive 计算的 TCP_USER_TIMEOUT 兜底,
 //     不值得为极端的"对端半关闭后持续回 win=0 零窗口"场景增加复杂度。
-func relaySplice(a, b *net.TCPConn, closeUp, closeDown time.Duration, closeAll func()) {
+func relaySplice(a, b *net.TCPConn, closeUp, closeDown time.Duration, errorClose bool, closeAll func()) {
 	debugf("relay splice: %s <-> %s", a.RemoteAddr(), b.RemoteAddr())
 
 	var (
-		wg   sync.WaitGroup
-		half atomic.Bool // 任一方向已正常 EOF 并进入半关闭阶段
+		wg         sync.WaitGroup
+		half       atomic.Bool // 任一方向已进入半关闭阶段
+		upWriteErr atomic.Bool // 上行写目标遇到 EPIPE 或目标 RST(ECONNRESET),下行改用 closeUp 短超时收尾
 	)
 	pipe := func(dst, src *net.TCPConn, isUpstream bool) {
 		// selfHalf: 对端先结束后,本方向继续读取 src 时的半关闭空闲超时
@@ -530,19 +590,49 @@ func relaySplice(a, b *net.TCPConn, closeUp, closeDown time.Duration, closeAll f
 		if isUpstream {
 			selfHalf, peerHalf = closeUp, closeDown
 		}
+		wrote := false
 		for {
 			n, err := dst.ReadFrom(src)
+			if n > 0 {
+				wrote = true
+			}
 			if err == nil {
 				break
 			}
+			// 上行写目标遇到 EPIPE,或遇到 ECONNRESET 且 dst.CloseWrite() 失败(目标已进入 TCP_CLOSE,
+			// 区别于客户端自身 RST 时目标仍可 CloseWrite):不强关下行,给对向设 closeUp 短超时让提前响应送达。
+			if !errorClose && isUpstream && closeUp > 0 && (isBrokenPipe(err) || (isConnReset(err) && dst.CloseWrite() != nil)) {
+				upWriteErr.Store(true)
+				if half.CompareAndSwap(false, true) {
+					debugf("relay splice upstream write err (%v), keep downstream for %s: %s <-> %s", err, closeUp, a.RemoteAddr(), b.RemoteAddr())
+					_ = dst.SetReadDeadline(time.Now().Add(closeUp)) // 对向 pipe 正在读 dst
+				}
+				return
+			}
+			// 下行远端读到 RST 且已向客户端转发过数据:
+			// 尝试对客户端执行 CloseWrite 验证 socket 仍可用(若客户端自身已 RST, Linux shutdown 会返回 ENOTCONN),
+			// 成功则先发 FIN 保留已发送响应并让上行按 closeUp 短超时收尾。
+			if !errorClose && !isUpstream && closeUp > 0 && wrote && isConnReset(err) {
+				if cwErr := dst.CloseWrite(); cwErr == nil {
+					if half.CompareAndSwap(false, true) {
+						debugf("relay splice downstream read RST, keep upstream for %s: %s <-> %s", closeUp, a.RemoteAddr(), b.RemoteAddr())
+						_ = dst.SetReadDeadline(time.Now().Add(closeUp)) // 对向 pipe 正在读 dst
+					}
+					return
+				}
+			}
 			// 半关闭后的读超时:仅匹配 SetReadDeadline(不误判 TCP_USER_TIMEOUT 的 ETIMEDOUT);
 			// 只要本轮有数据流动(n > 0)就视为活跃并续期,整窗无数据才关闭(实际空闲窗口 [T, 2T))。
-			if selfHalf > 0 && errors.Is(err, os.ErrDeadlineExceeded) && half.Load() {
+			timeout := selfHalf
+			if !isUpstream && upWriteErr.Load() {
+				timeout = closeUp
+			}
+			if timeout > 0 && errors.Is(err, os.ErrDeadlineExceeded) && half.Load() {
 				if n > 0 {
-					_ = src.SetReadDeadline(time.Now().Add(selfHalf))
+					_ = src.SetReadDeadline(time.Now().Add(timeout))
 					continue
 				}
-				debugf("relay splice half-close timeout (%s): %s <-> %s", selfHalf, a.RemoteAddr(), b.RemoteAddr())
+				debugf("relay splice half-close timeout (%s): %s <-> %s", timeout, a.RemoteAddr(), b.RemoteAddr())
 			}
 			closeAll()
 			return

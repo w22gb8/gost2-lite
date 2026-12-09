@@ -241,7 +241,7 @@ func (c *Chain) dialOnce(ctx context.Context, dl time.Time, addr string, bl *IPB
 func (n *Node) String() string { return n.Scheme + "://" + n.Addr }
 
 // connect 在已建立到该 hop 的连接 conn 上,让该 hop 去连接 target(失败时由调用方关闭底层连接)。
-// 所有返回值都通过 layer() 保留了底层 TCP 的半关闭能力。
+// ss 加密跳通过 layer() 包装为 *halfConn 保留底层 TCP 的半关闭能力;tcp/socks5/http 跳直接返回原连接或 *socksPrefixConn。
 func (n *Node) connect(conn net.Conn, target string) (net.Conn, error) {
 	switch n.Scheme {
 	case "tcp":

@@ -61,6 +61,7 @@ func main() {
 	flag.DurationVar(&base.Idle, "idle", base.Idle, "close both sides when there is no read/write in either direction for this long (0 = disable)")
 	flag.DurationVar(&base.CloseUpTimeout, "close_up_timeout", base.CloseUpTimeout, "idle timeout waiting client to target close after target to client finished first (<=0 = force close)")
 	flag.DurationVar(&base.CloseDownTimeout, "close_down_timeout", base.CloseDownTimeout, "idle timeout waiting target to client close after client to target finished first (<=0 = force close)")
+	flag.BoolVar(&base.ErrorClose, "error-close", base.ErrorClose, "force close both sides immediately on any stream error without waiting")
 	flag.DurationVar(&base.FirstWriteWait, "first_write_wait", base.FirstWriteWait, "max time to wait for client first packet to coalesce with SS header (0 = disable wait)")
 	flag.Var(&base.NoWaitPorts, "nowait_ports", "target TCP ports that skip SS first-packet wait, comma-separated or repeatable (e.g. 22,25,3306 or 2200-2210) (default "+defaultNoWaitPorts.String()+", pass \"\" to clear)")
 	flag.DurationVar(&base.Sock.KeepAliveIdle, "keepalive_idle", base.Sock.KeepAliveIdle, "TCP keepalive idle time before sending probes (<=0 = Go default and disable user_timeout, min 15s)")
@@ -138,8 +139,8 @@ func main() {
 		shadowaead2022.SetSaltCapacity(replayCap)
 	}
 	debug = dbg
-	debugf("defaults: retries=%d timeout=%s idle=%s close_up=%s close_down=%s splice=%v(supported=%v) user_timeout=%s mark=%s blacklist=%q replay_cap=%d",
-		base.Retries, base.Timeout, base.Idle, base.CloseUpTimeout, base.CloseDownTimeout, base.Splice, spliceSupported, base.Sock.effectiveUserTimeout(), base.Bind.Mark.String(), base.Blacklist, replayCap)
+	debugf("defaults: retries=%d timeout=%s idle=%s close_up=%s close_down=%s error_close=%v splice=%v(supported=%v) user_timeout=%s mark=%s blacklist=%q replay_cap=%d",
+		base.Retries, base.Timeout, base.Idle, base.CloseUpTimeout, base.CloseDownTimeout, base.ErrorClose, base.Splice, spliceSupported, base.Sock.effectiveUserTimeout(), base.Bind.Mark.String(), base.Blacklist, replayCap)
 
 	var services []*Service
 	for i, r := range routes {
@@ -174,6 +175,7 @@ func main() {
 			IdleTimeout:      rd.Idle,
 			CloseUpTimeout:   rd.CloseUpTimeout,
 			CloseDownTimeout: rd.CloseDownTimeout,
+			ErrorClose:       rd.ErrorClose,
 			FirstWriteWait:   rd.FirstWriteWait,
 			NoWaitPorts:      rd.NoWaitPorts,
 			Splice:           rd.Splice,

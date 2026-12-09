@@ -174,7 +174,7 @@ func TestRelaySpliceHalfCloseReadTimeout(t *testing.T) {
 		defer close(done)
 		defer closeAll()
 		// 上行(c1)先半关闭 -> 走 closeDown(120ms), closeUp 设为较大值确认区分方向
-		relaySplice(s1, s2, 2*time.Second, 120*time.Millisecond, closeAll)
+		relaySplice(s1, s2, 2*time.Second, 120*time.Millisecond, false, closeAll)
 	}()
 
 	if err := c1.CloseWrite(); err != nil {
@@ -204,7 +204,7 @@ func TestRelaySpliceHalfCloseActiveTransfer(t *testing.T) {
 	go func() {
 		defer close(done)
 		defer closeAll()
-		relaySplice(s1, s2, 120*time.Millisecond, 120*time.Millisecond, closeAll)
+		relaySplice(s1, s2, 120*time.Millisecond, 120*time.Millisecond, false, closeAll)
 	}()
 
 	// c1 半关闭后, c2 先慢速滴流跨越多个 halfClose 窗口, 再突发大块数据并正常关闭
@@ -434,4 +434,220 @@ func TestNewServiceInvalidQueryParams(t *testing.T) {
 	if _, err := NewService(n, base, RelayOpts{}, defaultSockOpts); err != nil {
 		t.Fatalf("NewService(valid) unexpected error: %v", err)
 	}
+}
+
+func TestRelaySpliceDownstreamRSTPolicy(t *testing.T) {
+	t.Run("after_data_graceful_fin", func(t *testing.T) {
+		c1, s1 := tcpLoopbackPair(t)
+		c2, s2 := tcpLoopbackPair(t)
+		defer c1.Close()
+		defer c2.Close()
+
+		closeAll := sync.OnceFunc(func() {
+			s1.Close()
+			s2.Close()
+		})
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			defer closeAll()
+			relaySplice(s1, s2, 2*time.Second, 2*time.Second, false, closeAll)
+		}()
+
+		want := bytes.Repeat([]byte("R"), 16<<10)
+		if _, err := c2.Write(want); err != nil {
+			t.Fatal(err)
+		}
+		got := make([]byte, len(want))
+		if _, err := io.ReadFull(c1, got); err != nil {
+			t.Fatalf("read initial response: %v", err)
+		}
+		if !bytes.Equal(got, want) {
+			t.Fatalf("response mismatch")
+		}
+
+		// 远端在发出响应后发 RST: relaySplice 应对客户端发 FIN(EOF) 而非立即强关。
+		_ = c2.SetLinger(0)
+		_ = c2.Close()
+
+		_ = c1.SetReadDeadline(time.Now().Add(time.Second))
+		var tail [1]byte
+		n, err := c1.Read(tail[:])
+		if n != 0 || err != io.EOF {
+			t.Fatalf("client Read after target RST = (%d, %v), want (0, io.EOF)", n, err)
+		}
+		_ = c1.CloseWrite()
+
+		select {
+		case <-done:
+		case <-time.After(time.Second):
+			t.Fatal("relaySplice did not exit promptly after client CloseWrite")
+		}
+	})
+
+	t.Run("zero_bytes_immediate_close", func(t *testing.T) {
+		c1, s1 := tcpLoopbackPair(t)
+		c2, s2 := tcpLoopbackPair(t)
+		defer c1.Close()
+		defer c2.Close()
+
+		closeAll := sync.OnceFunc(func() {
+			s1.Close()
+			s2.Close()
+		})
+		done := make(chan struct{})
+		start := time.Now()
+		go func() {
+			defer close(done)
+			defer closeAll()
+			relaySplice(s1, s2, 2*time.Second, 2*time.Second, false, closeAll)
+		}()
+
+		_ = c2.SetLinger(0)
+		_ = c2.Close()
+
+		select {
+		case <-done:
+			if elapsed := time.Since(start); elapsed > time.Second {
+				t.Fatalf("zero-byte RST waited %v, want immediate close", elapsed)
+			}
+		case <-time.After(1500 * time.Millisecond):
+			t.Fatal("relaySplice did not immediately close on zero-byte target RST")
+		}
+	})
+
+	t.Run("error_close_true_immediate_close", func(t *testing.T) {
+		c1, s1 := tcpLoopbackPair(t)
+		c2, s2 := tcpLoopbackPair(t)
+		defer c1.Close()
+		defer c2.Close()
+
+		closeAll := sync.OnceFunc(func() {
+			s1.Close()
+			s2.Close()
+		})
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			defer closeAll()
+			relaySplice(s1, s2, 2*time.Second, 2*time.Second, true, closeAll)
+		}()
+
+		want := []byte("partial")
+		if _, err := c2.Write(want); err != nil {
+			t.Fatal(err)
+		}
+		got := make([]byte, len(want))
+		if _, err := io.ReadFull(c1, got); err != nil {
+			t.Fatalf("read initial response: %v", err)
+		}
+
+		start := time.Now()
+		_ = c2.SetLinger(0)
+		_ = c2.Close()
+
+		select {
+		case <-done:
+			if elapsed := time.Since(start); elapsed > time.Second {
+				t.Fatalf("errorClose=true waited %v, want immediate close", elapsed)
+			}
+		case <-time.After(1500 * time.Millisecond):
+			t.Fatal("relaySplice(errorClose=true) did not immediately close on target RST")
+		}
+	})
+}
+
+func TestRelaySpliceUpstreamRSTPolicy(t *testing.T) {
+	t.Run("client_rst_immediate_close", func(t *testing.T) {
+		c1, s1 := tcpLoopbackPair(t)
+		c2, s2 := tcpLoopbackPair(t)
+		defer c1.Close()
+		defer c2.Close()
+
+		closeAll := sync.OnceFunc(func() {
+			s1.Close()
+			s2.Close()
+		})
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			defer closeAll()
+			relaySplice(s1, s2, 2*time.Second, 2*time.Second, false, closeAll)
+		}()
+
+		// 先收发一次确保链路处于活跃态, 随后客户端直接发 RST 而目标保持存活。
+		if _, err := c1.Write([]byte("ping")); err != nil {
+			t.Fatal(err)
+		}
+		buf := make([]byte, 4)
+		if _, err := io.ReadFull(c2, buf); err != nil {
+			t.Fatalf("read initial ping: %v", err)
+		}
+
+		start := time.Now()
+		_ = c1.SetLinger(0)
+		_ = c1.Close()
+
+		select {
+		case <-done:
+			if elapsed := time.Since(start); elapsed > time.Second {
+				t.Fatalf("client RST waited %v, want immediate close (not closeUp)", elapsed)
+			}
+		case <-time.After(1500 * time.Millisecond):
+			t.Fatal("relaySplice did not immediately close on client RST")
+		}
+	})
+
+	t.Run("target_rst_during_upload_preserves_response", func(t *testing.T) {
+		c1, s1 := tcpLoopbackPair(t)
+		c2, s2 := tcpLoopbackPair(t)
+		defer c1.Close()
+		defer c2.Close()
+
+		closeAll := sync.OnceFunc(func() {
+			s1.Close()
+			s2.Close()
+		})
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			defer closeAll()
+			relaySplice(s1, s2, 2*time.Second, 2*time.Second, false, closeAll)
+		}()
+
+		// c1 写入 2 字节, c2 只读 1 字节, 故意在 c2 接收缓冲留下 1 字节未读数据;
+		// 随后 c2 写出提前响应并 Close(), 内核会因未读数据在响应后发送 RST。
+		if _, err := c1.Write([]byte("HI")); err != nil {
+			t.Fatal(err)
+		}
+		var one [1]byte
+		if _, err := io.ReadFull(c2, one[:]); err != nil {
+			t.Fatalf("read 1 byte on target: %v", err)
+		}
+
+		want := bytes.Repeat([]byte("E"), 64<<10)
+		if _, err := c2.Write(want); err != nil {
+			t.Fatalf("target write early response: %v", err)
+		}
+		_ = c2.Close()
+
+		// 触发上行向已 RST 的目标写入(ECONNRESET/EPIPE), 然后客户端半关闭并读取完整提前响应。
+		_, _ = c1.Write(bytes.Repeat([]byte("U"), 4096))
+		_ = c1.CloseWrite()
+
+		_ = c1.SetReadDeadline(time.Now().Add(2 * time.Second))
+		got := make([]byte, len(want))
+		if _, err := io.ReadFull(c1, got); err != nil {
+			t.Fatalf("client read early response after target RST: %v", err)
+		}
+		if !bytes.Equal(got, want) {
+			t.Fatalf("early response content mismatch")
+		}
+
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			t.Fatal("relaySplice did not exit after early response delivered")
+		}
+	})
 }

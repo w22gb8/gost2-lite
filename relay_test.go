@@ -5,10 +5,14 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/binary"
+	"errors"
 	"io"
 	"net"
+	"os"
+	"path/filepath"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -439,5 +443,492 @@ func TestSocksPrefixConnForwardsLargeReadBuf(t *testing.T) {
 	}
 	if full64K != 2 {
 		t.Fatalf("expected 2 full 65535B writes through socksPrefixConn, got %d (writes=%v)", full64K, dst.writes)
+	}
+}
+
+// scriptedConn is a minimal net.Conn test double (without CloseWrite) for relay error-policy tests.
+type scriptedConn struct {
+	readFn    func([]byte) (int, error)
+	writeFn   func([]byte) (int, error)
+	closed    chan struct{}
+	closeOnce sync.Once
+}
+
+func newScriptedConn(readFn func([]byte) (int, error), writeFn func([]byte) (int, error)) *scriptedConn {
+	return &scriptedConn{
+		readFn:  readFn,
+		writeFn: writeFn,
+		closed:  make(chan struct{}),
+	}
+}
+
+func (c *scriptedConn) Read(p []byte) (int, error) {
+	if c.readFn != nil {
+		return c.readFn(p)
+	}
+	<-c.closed
+	return 0, net.ErrClosed
+}
+
+func (c *scriptedConn) Write(p []byte) (int, error) {
+	if c.writeFn != nil {
+		return c.writeFn(p)
+	}
+	return len(p), nil
+}
+
+func (c *scriptedConn) Close() error {
+	c.closeOnce.Do(func() { close(c.closed) })
+	return nil
+}
+
+func (c *scriptedConn) LocalAddr() net.Addr                { return &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 10001} }
+func (c *scriptedConn) RemoteAddr() net.Addr               { return &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 10002} }
+func (c *scriptedConn) SetDeadline(time.Time) error      { return nil }
+func (c *scriptedConn) SetReadDeadline(time.Time) error  { return nil }
+func (c *scriptedConn) SetWriteDeadline(time.Time) error { return nil }
+
+// scriptedHalfConn adds CloseWrite tracking on top of scriptedConn.
+type scriptedHalfConn struct {
+	*scriptedConn
+	cwCh           chan struct{}
+	cwOnce         sync.Once
+	cwCount        atomic.Int32
+	closedBeforeCW atomic.Bool
+}
+
+func newScriptedHalfConn(readFn func([]byte) (int, error), writeFn func([]byte) (int, error)) *scriptedHalfConn {
+	return &scriptedHalfConn{
+		scriptedConn: newScriptedConn(readFn, writeFn),
+		cwCh:         make(chan struct{}),
+	}
+}
+
+func (c *scriptedHalfConn) CloseWrite() error {
+	select {
+	case <-c.closed:
+		c.closedBeforeCW.Store(true)
+	default:
+	}
+	c.cwCount.Add(1)
+	c.cwOnce.Do(func() { close(c.cwCh) })
+	return nil
+}
+
+func TestRelayErrorPolicyEarlyResponse(t *testing.T) {
+	want := bytes.Repeat([]byte("R"), 20<<10)
+	upWriteErrHit := make(chan struct{})
+	var upOnce sync.Once
+
+	var gotMu sync.Mutex
+	var got bytes.Buffer
+
+	var client *scriptedHalfConn
+	client = newScriptedHalfConn(
+		func(p []byte) (int, error) {
+			select {
+			case <-client.cwCh:
+				return 0, io.EOF
+			case <-client.closed:
+				return 0, net.ErrClosed
+			default:
+			}
+			for i := range p {
+				p[i] = 'U'
+			}
+			return len(p), nil
+		},
+		func(p []byte) (int, error) {
+			gotMu.Lock()
+			got.Write(p)
+			gotMu.Unlock()
+			return len(p), nil
+		},
+	)
+
+	respReader := bytes.NewReader(want)
+	var target *scriptedHalfConn
+	target = newScriptedHalfConn(
+		func(p []byte) (int, error) {
+			// Wait until upstream write has definitely failed first, proving relay keeps downstream alive.
+			select {
+			case <-upWriteErrHit:
+			case <-target.closed:
+				return 0, net.ErrClosed
+			}
+			if respReader.Len() == len(want) {
+				time.Sleep(20 * time.Millisecond)
+			}
+			return respReader.Read(p)
+		},
+		func(p []byte) (int, error) {
+			upOnce.Do(func() { close(upWriteErrHit) })
+			return 0, errors.New("write: broken pipe")
+		},
+	)
+
+	start := time.Now()
+	relay(client, target, RelayOpts{
+		IdleTimeout:      5 * time.Second,
+		CloseUpTimeout:   2 * time.Second,
+		CloseDownTimeout: 5 * time.Second,
+	}, "early.example:80", 80)
+
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("relay took too long (%v) after early response finished", elapsed)
+	}
+	gotMu.Lock()
+	defer gotMu.Unlock()
+	if !bytes.Equal(got.Bytes(), want) {
+		t.Fatalf("client received %d bytes, want %d bytes", got.Len(), len(want))
+	}
+	if client.cwCount.Load() != 1 {
+		t.Fatalf("client CloseWrite count = %d, want 1", client.cwCount.Load())
+	}
+}
+
+func TestRelayErrorPolicyDownstreamReadErrHalfClose(t *testing.T) {
+	want := bytes.Repeat([]byte("D"), 16<<10)
+	respReader := bytes.NewReader(want)
+
+	var gotMu sync.Mutex
+	var got bytes.Buffer
+
+	var client *scriptedHalfConn
+	client = newScriptedHalfConn(
+		func(p []byte) (int, error) {
+			select {
+			case <-client.cwCh:
+				return 0, io.EOF
+			case <-client.closed:
+				return 0, net.ErrClosed
+			}
+		},
+		func(p []byte) (int, error) {
+			gotMu.Lock()
+			got.Write(p)
+			gotMu.Unlock()
+			return len(p), nil
+		},
+	)
+
+	target := newScriptedHalfConn(
+		func(p []byte) (int, error) {
+			if respReader.Len() > 0 {
+				return respReader.Read(p)
+			}
+			return 0, syscall.ECONNRESET
+		},
+		nil,
+	)
+
+	start := time.Now()
+	relay(client, target, RelayOpts{
+		IdleTimeout:      5 * time.Second,
+		CloseUpTimeout:   2 * time.Second,
+		CloseDownTimeout: 5 * time.Second,
+	}, "rst.example:443", 443)
+
+	if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+		t.Fatalf("relay waited too long (%v), expected prompt exit after client observed CloseWrite", elapsed)
+	}
+	if client.cwCount.Load() != 1 {
+		t.Fatalf("client CloseWrite count = %d, want 1", client.cwCount.Load())
+	}
+	if client.closedBeforeCW.Load() {
+		t.Fatalf("client was Close()d before CloseWrite()")
+	}
+	gotMu.Lock()
+	defer gotMu.Unlock()
+	if !bytes.Equal(got.Bytes(), want) {
+		t.Fatalf("client received %d bytes, want %d bytes", got.Len(), len(want))
+	}
+}
+
+func TestRelayErrorPolicyDownstreamReadErrNoHalfClose(t *testing.T) {
+	client := newScriptedConn(nil, nil)
+	respReader := bytes.NewReader([]byte("early response"))
+	target := newScriptedHalfConn(
+		func(p []byte) (int, error) {
+			if respReader.Len() > 0 {
+				return respReader.Read(p)
+			}
+			return 0, syscall.ECONNRESET
+		},
+		nil,
+	)
+
+	start := time.Now()
+	relay(client, target, RelayOpts{
+		IdleTimeout:      5 * time.Second,
+		CloseUpTimeout:   2 * time.Second,
+		CloseDownTimeout: 5 * time.Second,
+	}, "nohc.example:443", 443)
+
+	if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+		t.Fatalf("relay without CloseWrite waited %v, want immediate force close", elapsed)
+	}
+}
+
+func TestRelayErrorPolicyClientReadErrClosesTargetImmediately(t *testing.T) {
+	client := newScriptedHalfConn(
+		func(p []byte) (int, error) {
+			return 0, errors.New("read: connection reset by peer")
+		},
+		nil,
+	)
+	target := newScriptedHalfConn(nil, nil)
+
+	start := time.Now()
+	relay(client, target, RelayOpts{
+		IdleTimeout:      5 * time.Second,
+		CloseUpTimeout:   2 * time.Second,
+		CloseDownTimeout: 5 * time.Second,
+	}, "clientrst.example:443", 443)
+
+	if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+		t.Fatalf("client read error waited %v, want immediate target close (not CloseDownTimeout)", elapsed)
+	}
+	if target.cwCount.Load() != 0 {
+		t.Fatalf("target CloseWrite count = %d, want 0 on client read error", target.cwCount.Load())
+	}
+}
+
+func TestRelayErrorPolicyClientWriteErrClosesTargetImmediately(t *testing.T) {
+	client := newScriptedHalfConn(
+		nil,
+		func(p []byte) (int, error) {
+			return 0, errors.New("write: broken pipe")
+		},
+	)
+	var target *scriptedHalfConn
+	target = newScriptedHalfConn(
+		func(p []byte) (int, error) {
+			select {
+			case <-target.closed:
+				return 0, net.ErrClosed
+			default:
+				p[0] = 'X'
+				return 1, nil
+			}
+		},
+		nil,
+	)
+
+	start := time.Now()
+	relay(client, target, RelayOpts{
+		IdleTimeout:      5 * time.Second,
+		CloseUpTimeout:   2 * time.Second,
+		CloseDownTimeout: 5 * time.Second,
+	}, "clientwerr.example:443", 443)
+
+	if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+		t.Fatalf("client write error waited %v, want immediate target close", elapsed)
+	}
+	if client.cwCount.Load() != 0 {
+		t.Fatalf("client CloseWrite count = %d, want 0 on client write error", client.cwCount.Load())
+	}
+}
+
+func TestRelayErrorCloseTrueForcesImmediateClose(t *testing.T) {
+	t.Run("upstream_write_err", func(t *testing.T) {
+		client := newScriptedHalfConn(
+			func(p []byte) (int, error) {
+				p[0] = 'U'
+				return 1, nil
+			},
+			nil,
+		)
+		target := newScriptedHalfConn(
+			nil,
+			func(p []byte) (int, error) {
+				return 0, errors.New("write: broken pipe")
+			},
+		)
+		start := time.Now()
+		relay(client, target, RelayOpts{
+			IdleTimeout:      5 * time.Second,
+			CloseUpTimeout:   2 * time.Second,
+			CloseDownTimeout: 5 * time.Second,
+			ErrorClose:       true,
+		}, "ec-up.example:80", 80)
+		if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+			t.Fatalf("ErrorClose=true upstream write err waited %v, want immediate close", elapsed)
+		}
+		if client.cwCount.Load() != 0 {
+			t.Fatalf("client CloseWrite count = %d, want 0 when ErrorClose=true", client.cwCount.Load())
+		}
+	})
+
+	t.Run("downstream_read_err", func(t *testing.T) {
+		client := newScriptedHalfConn(nil, nil)
+		respReader := bytes.NewReader([]byte("early response"))
+		target := newScriptedHalfConn(
+			func(p []byte) (int, error) {
+				if respReader.Len() > 0 {
+					return respReader.Read(p)
+				}
+				return 0, syscall.ECONNRESET
+			},
+			nil,
+		)
+		start := time.Now()
+		relay(client, target, RelayOpts{
+			IdleTimeout:      5 * time.Second,
+			CloseUpTimeout:   2 * time.Second,
+			CloseDownTimeout: 5 * time.Second,
+			ErrorClose:       true,
+		}, "ec-down.example:443", 443)
+		if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+			t.Fatalf("ErrorClose=true downstream read err waited %v, want immediate close", elapsed)
+		}
+		if client.cwCount.Load() != 0 {
+			t.Fatalf("client CloseWrite count = %d, want 0 when ErrorClose=true", client.cwCount.Load())
+		}
+	})
+}
+
+func TestRelayDownstreamReadErrWhitelist(t *testing.T) {
+	t.Run("zero_bytes_written_rst", func(t *testing.T) {
+		client := newScriptedHalfConn(nil, nil)
+		target := newScriptedHalfConn(
+			func(p []byte) (int, error) {
+				return 0, syscall.ECONNRESET
+			},
+			nil,
+		)
+		start := time.Now()
+		relay(client, target, RelayOpts{
+			IdleTimeout:      5 * time.Second,
+			CloseUpTimeout:   2 * time.Second,
+			CloseDownTimeout: 5 * time.Second,
+		}, "zero-rst.example:443", 443)
+		if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+			t.Fatalf("zero-byte RST waited %v, want immediate close", elapsed)
+		}
+		if client.cwCount.Load() != 0 {
+			t.Fatalf("client CloseWrite count = %d, want 0 on zero-byte RST", client.cwCount.Load())
+		}
+	})
+
+	t.Run("non_rst_error_after_data", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			err  error
+		}{
+			{"aead_auth_failed", errors.New("aes: payload auth failed")},
+			{"unexpected_eof", io.ErrUnexpectedEOF},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				client := newScriptedHalfConn(nil, nil)
+				respReader := bytes.NewReader([]byte("partial payload"))
+				target := newScriptedHalfConn(
+					func(p []byte) (int, error) {
+						if respReader.Len() > 0 {
+							return respReader.Read(p)
+						}
+						return 0, tc.err
+					},
+					nil,
+				)
+				start := time.Now()
+				relay(client, target, RelayOpts{
+					IdleTimeout:      5 * time.Second,
+					CloseUpTimeout:   2 * time.Second,
+					CloseDownTimeout: 5 * time.Second,
+				}, "auth-err.example:443", 443)
+				if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+					t.Fatalf("%s waited %v, want immediate close", tc.name, elapsed)
+				}
+				if client.cwCount.Load() != 0 {
+					t.Fatalf("client CloseWrite count = %d, want 0 on %s", client.cwCount.Load(), tc.name)
+				}
+			})
+		}
+	})
+
+	t.Run("tunnel_conn_rst_after_data", func(t *testing.T) {
+		client := newScriptedHalfConn(nil, nil)
+		respReader := bytes.NewReader([]byte("partial tunnel payload"))
+		rawTarget := newScriptedHalfConn(
+			func(p []byte) (int, error) {
+				if respReader.Len() > 0 {
+					return respReader.Read(p)
+				}
+				return 0, syscall.ECONNRESET
+			},
+			nil,
+		)
+		tunnelTarget := layer(rawTarget, rawTarget)
+		start := time.Now()
+		relay(client, tunnelTarget, RelayOpts{
+			IdleTimeout:      5 * time.Second,
+			CloseUpTimeout:   2 * time.Second,
+			CloseDownTimeout: 5 * time.Second,
+		}, "tunnel-rst.example:443", 443)
+		if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+			t.Fatalf("tunnel RST waited %v, want immediate close", elapsed)
+		}
+		if client.cwCount.Load() != 0 {
+			t.Fatalf("client CloseWrite count = %d, want 0 on tunnel RST", client.cwCount.Load())
+		}
+	})
+
+	t.Run("close_up_timeout_zero_skips_close_write", func(t *testing.T) {
+		client := newScriptedHalfConn(nil, nil)
+		respReader := bytes.NewReader([]byte("early response"))
+		target := newScriptedHalfConn(
+			func(p []byte) (int, error) {
+				if respReader.Len() > 0 {
+					return respReader.Read(p)
+				}
+				return 0, syscall.ECONNRESET
+			},
+			nil,
+		)
+		start := time.Now()
+		relay(client, target, RelayOpts{
+			IdleTimeout:      5 * time.Second,
+			CloseUpTimeout:   0,
+			CloseDownTimeout: 5 * time.Second,
+		}, "zero-timeout.example:443", 443)
+		if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+			t.Fatalf("CloseUpTimeout=0 waited %v, want immediate close", elapsed)
+		}
+		if client.cwCount.Load() != 0 {
+			t.Fatalf("client CloseWrite count = %d, want 0 when CloseUpTimeout <= 0", client.cwCount.Load())
+		}
+	})
+}
+
+func TestConfigErrorCloseJSONKeys(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		json string
+		want bool
+	}{
+		{"underscore_true", `{"error_close": true, "ServeNodes": ["socks5://:1080"]}`, true},
+		{"hyphen_true", `{"error-close": true, "ServeNodes": ["socks5://:1080"]}`, true},
+		{"underscore_overrides_hyphen", `{"error_close": false, "error-close": true, "ServeNodes": ["socks5://:1080"]}`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := filepath.Join(t.TempDir(), "cfg.json")
+			if err := os.WriteFile(p, []byte(tc.json), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			cfg, err := LoadConfig(p)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := cfg.apply(RouteDefaults{}, nil).ErrorClose
+			if got != tc.want {
+				t.Fatalf("ErrorClose = %v, want %v", got, tc.want)
+			}
+			// CLI -error-close flag takes precedence over both JSON keys.
+			gotSkipped := cfg.apply(RouteDefaults{ErrorClose: !tc.want}, map[string]bool{"error-close": true}).ErrorClose
+			if gotSkipped != !tc.want {
+				t.Fatalf("skipped ErrorClose = %v, want %v", gotSkipped, !tc.want)
+			}
+		})
 	}
 }
