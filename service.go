@@ -402,7 +402,18 @@ func (h *socks5Handler) handshake(conn net.Conn) (target string, port uint16, le
 	if err = sr.ensure(4 + addrLen); err != nil {
 		return "", 0, nil, err
 	}
+	if atyp == socks.AtypDomainName {
+		dlen := int(sr.buf[sr.r+4])
+		if !isValidHostBytes(sr.buf[sr.r+5 : sr.r+5+dlen]) {
+			_, _ = conn.Write(socksReplyAddrUnsupported[:])
+			return "", 0, nil, errors.New("invalid domain")
+		}
+	}
 	target, port = formatSocksTarget(atyp, sr.buf[sr.r+4:sr.r+4+addrLen])
+	if port == 0 {
+		_, _ = conn.Write(socksReplyAddrUnsupported[:])
+		return "", 0, nil, errors.New("invalid port 0")
+	}
 	sr.r += 4 + addrLen
 
 	if sr.r < sr.w {
@@ -518,6 +529,22 @@ func (h *ssHandler) Handle(conn net.Conn) {
 		return
 	}
 
+	var port uint16
+	if len(target) >= 2 {
+		port = binary.BigEndian.Uint16(target[len(target)-2:])
+	}
+	if port == 0 {
+		debugf("ss %s: invalid port 0", conn.RemoteAddr())
+		return
+	}
+	if target[0] == socks.AtypDomainName {
+		dlen := int(target[1])
+		if 2+dlen+2 > len(target) || !isValidHostBytes(target[2:2+dlen]) {
+			debugf("ss %s: invalid domain", conn.RemoteAddr())
+			return
+		}
+	}
+
 	targetStr := target.String()
 	ctx, cancel := context.WithDeadline(context.Background(), dl)
 	rc, err := h.chain.Dial(ctx, targetStr)
@@ -525,10 +552,6 @@ func (h *ssHandler) Handle(conn net.Conn) {
 	if err != nil {
 		debugf("ss %s -> %s: %v", conn.RemoteAddr(), targetStr, err)
 		return
-	}
-	var port uint16
-	if len(target) >= 2 {
-		port = binary.BigEndian.Uint16(target[len(target)-2:])
 	}
 	debugf("ss %s <-> %s", conn.RemoteAddr(), targetStr)
 	relay(layer(conn, sc), rc, h.opts, targetStr, port)

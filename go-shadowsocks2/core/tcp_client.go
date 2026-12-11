@@ -120,5 +120,5 @@ func (c *tcpClientConn) CloseWrite() error {
 	if cw, ok := c.Conn.(interface{ CloseWrite() error }); ok {
 		return cw.CloseWrite()
 	}
-	return errors.New("half-close not supported")
+	return errors.ErrUnsupported
 }

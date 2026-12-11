@@ -325,7 +325,7 @@ func (c *socksPrefixConn) CloseWrite() error {
 	if cw, ok := c.Conn.(closeWriter); ok {
 		return cw.CloseWrite()
 	}
-	return errors.New("half-close not supported")
+	return errors.ErrUnsupported
 }
 
 func (c *socksPrefixConn) ReleaseRead() {

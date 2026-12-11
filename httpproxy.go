@@ -160,13 +160,38 @@ func basicCred(u *url.Userinfo) string {
 	return base64.StdEncoding.EncodeToString([]byte(u.Username() + ":" + p))
 }
 
+// isValidHost 校验主机名/目标串非空且仅含可见 ASCII 字符 (0x21..0x7e)，防止控制字符、空白或非 ASCII 注入。
+func isValidHost(s string) bool {
+	if len(s) == 0 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if c := s[i]; c <= ' ' || c >= 0x7f {
+			return false
+		}
+	}
+	return true
+}
+
+func isValidHostBytes(b []byte) bool {
+	if len(b) == 0 {
+		return false
+	}
+	for _, c := range b {
+		if c <= ' ' || c >= 0x7f {
+			return false
+		}
+	}
+	return true
+}
+
 // withPort 保证 host:port 形式,缺省端口使用 def,并校验端口范围 1..65535。
 func withPort(auth string, def uint16) (string, uint16, error) {
 	if auth == "" {
 		return "", 0, errMalformed
 	}
 	if h, p, err := net.SplitHostPort(auth); err == nil {
-		if h == "" || strings.IndexAny(h, " \t") >= 0 {
+		if !isValidHost(h) {
 			return "", 0, errMalformed
 		}
 		if p == "" {
@@ -179,7 +204,7 @@ func withPort(auth string, def uint16) (string, uint16, error) {
 		return net.JoinHostPort(h, p), uint16(port), nil
 	}
 	h := strings.TrimSuffix(strings.TrimPrefix(auth, "["), "]")
-	if h == "" || strings.IndexAny(h, " \t") >= 0 || (strings.Contains(h, ":") && (!strings.HasPrefix(auth, "[") || !strings.HasSuffix(auth, "]"))) {
+	if !isValidHost(h) || (strings.Contains(h, ":") && (!strings.HasPrefix(auth, "[") || !strings.HasSuffix(auth, "]"))) {
 		return "", 0, errMalformed
 	}
 	return net.JoinHostPort(h, strconv.Itoa(int(def))), def, nil
@@ -413,6 +438,9 @@ func buildForwardHead(r *httpReq, authority, path string, proxy *Node, extra []b
 
 // connectHTTP 在 conn 上向 http 代理发送 CONNECT target。
 func (n *Node) connectHTTP(conn net.Conn, target string) (net.Conn, error) {
+	if !isValidHost(target) {
+		return nil, fmt.Errorf("http CONNECT: invalid target %q", target)
+	}
 	var b bytes.Buffer
 	if n.User == nil {
 		b.Grow(64 + len(target)*2)

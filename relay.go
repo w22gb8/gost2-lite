@@ -140,7 +140,7 @@ func (c *halfConn) CloseWrite() error {
 	if cw, ok := c.raw.(closeWriter); ok {
 		return cw.CloseWrite()
 	}
-	return errors.New("half-close not supported")
+	return errors.ErrUnsupported
 }
 
 func (c *halfConn) NeedFirstWrite() bool {
@@ -404,7 +404,9 @@ func relay(a, b net.Conn, o RelayOpts, target string, port uint16) {
 		var halfClosed bool
 		if err == nil {
 			if cw, ok := dst.(closeWriter); ok {
-				_ = cw.CloseWrite()
+				if closeErr := cw.CloseWrite(); closeErr != nil && !errors.Is(closeErr, errors.ErrUnsupported) {
+					err = writeSideError{closeErr}
+				}
 			}
 		} else if !o.ErrorClose && o.CloseUpTimeout > 0 && !isUpstream && wrote && !isWriteSideError(err) && !isTunnelConn(src) && isConnReset(err) && !forced.Load() {
 			// 下行直连目标在已转发响应后遇到 ECONNRESET 且未触发强关时,若客户端支持 CloseWrite,
@@ -637,7 +639,18 @@ func relaySplice(a, b *net.TCPConn, closeUp, closeDown time.Duration, errorClose
 			closeAll()
 			return
 		}
-		_ = dst.CloseWrite()
+		if cwErr := dst.CloseWrite(); cwErr != nil {
+			if !errorClose && isUpstream && closeUp > 0 {
+				upWriteErr.Store(true)
+				if half.CompareAndSwap(false, true) {
+					debugf("relay splice upstream CloseWrite err (%v), keep downstream for %s: %s <-> %s", cwErr, closeUp, a.RemoteAddr(), b.RemoteAddr())
+					_ = dst.SetReadDeadline(time.Now().Add(closeUp)) // 对向 pipe 正在读 dst
+				}
+				return
+			}
+			closeAll()
+			return
+		}
 		if half.CompareAndSwap(false, true) {
 			if peerHalf <= 0 {
 				closeAll()
