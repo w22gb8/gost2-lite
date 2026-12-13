@@ -12,7 +12,7 @@ import (
 	"net/netip"
 	"strconv"
 	"strings"
-	"sync/atomic"
+	"sync"
 	"time"
 
 	"github.com/go-gost/go-shadowsocks2/core"
@@ -26,14 +26,24 @@ type Handler interface {
 
 // Service 是一个 -L 监听服务。
 type Service struct {
-	node    *Node
-	sock    SockOpts
-	handler Handler
-	ln      net.Listener
+	node         *Node
+	sock         SockOpts
+	handler      Handler
+	ln           net.Listener
+	pools        []*backendPool
+	poolsMu      sync.Mutex
+	poolsStarted bool
 }
 
 func NewService(n *Node, base *Chain, opts RelayOpts, sock SockOpts) (*Service, error) {
+	if len(n.Addrs) > 1 || n.dynamicAddr {
+		return nil, fmt.Errorf("%q: listen node (-L) does not support multiple addresses, port ranges, or IPv6 CIDR", n.Raw)
+	}
 	chain := *base // 每个 -L 可用查询参数覆盖
+	if len(base.Hops) > 0 {
+		chain.Hops = append([]*Node(nil), base.Hops...)
+	}
+	chain.Backend = chain.Backend.orDefault()
 	if cnt, ok, err := n.paramInt("retries"); err != nil {
 		return nil, fmt.Errorf("%q: %w", n.Raw, err)
 	} else if ok {
@@ -122,10 +132,33 @@ func NewService(n *Node, base *Chain, opts RelayOpts, sock SockOpts) (*Service, 
 		}
 		chain.Bind.Mark = m
 	}
+	if bo, err := chain.Backend.applyNodeParams(n); err != nil {
+		return nil, fmt.Errorf("%q: %w", n.Raw, err)
+	} else if err := bo.validate(); err != nil {
+		return nil, fmt.Errorf("%q: %w", n.Raw, err)
+	} else {
+		chain.Backend = bo
+	}
 	if err := chain.prepareBind(); err != nil {
 		return nil, fmt.Errorf("%q: %w", n.Raw, err)
 	}
-	if n.Params.Has("blacklist") {
+	activePools, err := chain.preparePools()
+	if err != nil {
+		return nil, fmt.Errorf("%q: %w", n.Raw, err)
+	}
+	if n.Scheme == "tcp" {
+		if n.Params.Has("blacklist") {
+			return nil, fmt.Errorf("%q: blacklist is not supported on tcp forward (-L tcp://) nodes", n.Raw)
+		}
+		// tcp:// 端口转发目标由管理员静态配置,豁免全局/路由级 blacklist(仅直连出口动态代理目标启用黑名单)
+		chain.Blacklist = nil
+	} else if len(chain.Hops) > 0 {
+		if n.Params.Has("blacklist") {
+			return nil, fmt.Errorf("%q: blacklist is only supported on direct egress (-L without -F) nodes; forward chains delegate filtering to the exit server", n.Raw)
+		}
+		// 存在 -F 转发链时豁免全局/路由级 blacklist,交由远端出口服务端统一做完整 IP+域名过滤
+		chain.Blacklist = nil
+	} else if n.Params.Has("blacklist") {
 		var paths []string
 		for _, v := range n.Params["blacklist"] {
 			v = strings.TrimSpace(v)
@@ -146,30 +179,10 @@ func NewService(n *Node, base *Chain, opts RelayOpts, sock SockOpts) (*Service, 
 	if !chain.Blacklist.Empty() {
 		debugf("blacklist (%s %s): %d ranges", n.Scheme, n.Addr, len(chain.Blacklist.ranges))
 	}
-	s := &Service{node: n, sock: sock}
+	s := &Service{node: n, sock: sock, pools: activePools}
 	switch n.Scheme {
 	case "socks5":
 		s.handler = newSocks5Handler(n, &chain, opts)
-	case "ssc":
-		// 本地 ss 客户端:接收 SOCKS5,经链(+ 末端 ss 跳)转发到 ss 服务器
-		srv := n.Params.Get("server")
-		if h, p, err := net.SplitHostPort(srv); err != nil || h == "" || p == "" {
-			return nil, fmt.Errorf("%q: bad server %q", n.Raw, srv)
-		}
-		if n.Pad.Enabled {
-			debugf("ss2022 ext_pad (ssc %s -> %s, %s): chunks=%d pad=%d..%d",
-				n.Addr, srv, n.Method, n.Pad.PadChunks, n.Pad.MinPad, n.Pad.MaxPad)
-		}
-		hop := &Node{
-			Scheme:   "ss",
-			Addr:     srv,
-			Method:   n.Method,
-			Password: n.Password,
-			Pad:      n.Pad,
-			ssClient: n.ssClient,
-		}
-		chain.Hops = append(append([]*Node{}, chain.Hops...), hop)
-		s.handler = newSocks5Handler(&Node{Addr: n.Addr}, &chain, opts)
 	case "ss":
 		h, err := newSSHandler(n, &chain, opts)
 		if err != nil {
@@ -180,7 +193,27 @@ func NewService(n *Node, base *Chain, opts RelayOpts, sock SockOpts) (*Service, 
 		if len(n.Remotes) == 0 {
 			return nil, fmt.Errorf("%q: tcp forward needs a remote, e.g. tcp://:8080/host:80", n.Raw)
 		}
-		s.handler = &tcpForwardHandler{remotes: n.Remotes, chain: &chain, opts: opts}
+		remoteAddrs := make([]string, len(n.Remotes))
+		for i, r := range n.Remotes {
+			remoteAddrs[i] = r.addr
+		}
+		directProbe := len(chain.Hops) == 0
+		var (
+			pool *backendPool
+			err  error
+		)
+		if directProbe {
+			pool, err = chain.poolReg.getOrCreate(remoteAddrs, chain.Backend, chain.bindCache, true, chain.resolver)
+		} else {
+			pool, err = newBackendPool(remoteAddrs, chain.Backend, nil, false, nil)
+		}
+		if err != nil {
+			return nil, fmt.Errorf("%q: %w", n.Raw, err)
+		}
+		if pool.needsLifecycle() {
+			s.pools = append(s.pools, pool)
+		}
+		s.handler = &tcpForwardHandler{pool: pool, chain: &chain, opts: opts}
 	case "http":
 		s.handler = newHTTPHandler(n, &chain, opts)
 	default:
@@ -195,6 +228,14 @@ func (s *Service) Listen() error {
 		return err
 	}
 	s.ln = ln
+	s.poolsMu.Lock()
+	if !s.poolsStarted {
+		s.poolsStarted = true
+		for _, p := range s.pools {
+			p.Start()
+		}
+	}
+	s.poolsMu.Unlock()
 	log.Printf("listening on %s (%s)", ln.Addr(), s.node.Scheme)
 	return nil
 }
@@ -232,6 +273,14 @@ func (s *Service) Close() {
 	if s.ln != nil {
 		s.ln.Close()
 	}
+	s.poolsMu.Lock()
+	if s.poolsStarted {
+		s.poolsStarted = false
+		for _, p := range s.pools {
+			p.Stop()
+		}
+	}
+	s.poolsMu.Unlock()
 }
 
 // ---------------- socks5 server ----------------
@@ -560,23 +609,85 @@ func (h *ssHandler) Handle(conn net.Conn) {
 // ---------------- tcp port forward ----------------
 
 type tcpForwardHandler struct {
-	remotes []tcpRemote
-	chain   *Chain
-	opts    RelayOpts
-	idx     atomic.Uint64
+	pool  *backendPool
+	chain *Chain
+	opts  RelayOpts
 }
 
 func (h *tcpForwardHandler) Handle(conn net.Conn) {
 	dl := time.Now().Add(h.chain.Timeout)
-	remote := h.remotes[(h.idx.Add(1)-1)%uint64(len(h.remotes))]
 	ctx, cancel := context.WithDeadline(context.Background(), dl)
-	rc, err := h.chain.Dial(ctx, remote.addr)
-	cancel()
-	if err != nil {
+	defer cancel()
+
+	attempts := max(h.chain.Retries, 0) + 1
+	var (
+		rc         net.Conn
+		chosen     *backendNode
+		chosenPort uint16
+		dialed     string
+		lastErr    error
+	)
+	for attempt := 0; attempt < attempts; attempt++ {
+		if cerr := ctx.Err(); cerr != nil {
+			if lastErr == nil {
+				lastErr = cerr
+			}
+			break
+		}
+		var candBuf [8]*backendNode
+		candidates := h.pool.appendCandidates(candBuf[:0])
+		for i, node := range candidates {
+			if cerr := ctx.Err(); cerr != nil {
+				if lastErr == nil {
+					lastErr = cerr
+				}
+				break
+			}
+			candCtx := ctx
+			candDL := dl
+			var candCancel context.CancelFunc
+			if i+1 < len(candidates) && h.pool.opts.ConnectTimeout > 0 {
+				candCtx, candCancel = context.WithTimeout(ctx, h.pool.opts.ConnectTimeout)
+				if t, ok := candCtx.Deadline(); ok {
+					candDL = t
+				}
+			}
+			c, targetAddr, port, err := h.pool.dialCandidate(candCtx, node, func(ipCtx context.Context, addr string, _ uint16) (net.Conn, error) {
+				subDL := candDL
+				if t, ok := ipCtx.Deadline(); ok {
+					subDL = t
+				}
+				return h.chain.dialAttempt(ipCtx, subDL, addr)
+			})
+			if candCancel != nil {
+				candCancel()
+			}
+			if err != nil {
+				lastErr = err
+				if i+1 < len(candidates) {
+					debugf("tcp %s -> %s (%s) failed (%v), trying next backend %s", conn.RemoteAddr(), node.rawAddr, targetAddr, err, candidates[i+1].rawAddr)
+				}
+				continue
+			}
+			rc = c
+			chosen = node
+			chosenPort = port
+			dialed = targetAddr
+			break
+		}
+		if rc != nil {
+			break
+		}
+	}
+	if rc == nil {
 		conn.Close()
-		debugf("tcp %s -> %s: %v", conn.RemoteAddr(), remote.addr, err)
+		debugf("tcp %s -> %s: %v", conn.RemoteAddr(), h.pool.addrsLabel(), lastErr)
 		return
 	}
-	debugf("tcp %s <-> %s", conn.RemoteAddr(), remote.addr)
-	relay(conn, rc, h.opts, remote.addr, remote.port)
+	if dialed != chosen.rawAddr {
+		debugf("tcp %s <-> %s (%s)", conn.RemoteAddr(), chosen.rawAddr, dialed)
+	} else {
+		debugf("tcp %s <-> %s", conn.RemoteAddr(), chosen.rawAddr)
+	}
+	relay(conn, rc, h.opts, dialed, chosenPort)
 }

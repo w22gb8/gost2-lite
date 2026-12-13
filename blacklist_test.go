@@ -397,10 +397,10 @@ func TestBlacklistOnListenAndForwardNodes(t *testing.T) {
 		t.Fatal("empty ?blacklist= on -L should clear route/global default blacklist")
 	}
 
-	// 4. -L 配黑名单 + -F 转发链模式: 仅检查 IP 字面量, 域名不做本地 DNS 解析、原样透传给上游(杜绝 DNS 泄露)
+	// 4. 存在 -F 转发链时: -L 禁止显式 ?blacklist=, 全局/路由级 blacklist 自动豁免,
+	//    纯 IP 与域名均不做本地过滤与本地 DNS 解析, 原样透传给上游由远端出口服务端过滤。
 	var (
 		upMu      sync.Mutex
-		upAccepts int
 		upGotAtyp byte
 		upGotHost string
 		upGotPort uint16
@@ -418,9 +418,6 @@ func TestBlacklistOnListenAndForwardNodes(t *testing.T) {
 			}
 			go func(c net.Conn) {
 				defer c.Close()
-				upMu.Lock()
-				upAccepts++
-				upMu.Unlock()
 				buf := make([]byte, 512)
 				if _, err := io.ReadFull(c, buf[:3]); err != nil {
 					return
@@ -430,8 +427,17 @@ func TestBlacklistOnListenAndForwardNodes(t *testing.T) {
 					return
 				}
 				atyp := buf[3]
-				var host string
+				var (
+					host string
+					port uint16
+				)
 				switch atyp {
+				case socks.AtypIPv4:
+					if _, err := io.ReadFull(c, buf[:6]); err != nil {
+						return
+					}
+					host = net.IP(buf[:4]).String()
+					port = binary.BigEndian.Uint16(buf[4:6])
 				case socks.AtypDomainName:
 					if _, err := io.ReadFull(c, buf[:1]); err != nil {
 						return
@@ -441,14 +447,15 @@ func TestBlacklistOnListenAndForwardNodes(t *testing.T) {
 						return
 					}
 					host = string(buf[:dlen])
-					upMu.Lock()
-					upGotAtyp = atyp
-					upGotHost = host
-					upGotPort = binary.BigEndian.Uint16(buf[dlen : dlen+2])
-					upMu.Unlock()
+					port = binary.BigEndian.Uint16(buf[dlen : dlen+2])
 				default:
 					return
 				}
+				upMu.Lock()
+				upGotAtyp = atyp
+				upGotHost = host
+				upGotPort = port
+				upMu.Unlock()
 				_, _ = c.Write([]byte{5, 0, 0, 1, 0, 0, 0, 0, 0, 0})
 				_, _ = c.Write([]byte("OK"))
 			}(c)
@@ -464,7 +471,25 @@ func TestBlacklistOnListenAndForwardNodes(t *testing.T) {
 	}
 	baseFwd.Timeout = 2 * time.Second
 	baseFwd.resolver = res
-	nodeLFwd, err := ParseNode("socks5://:0?blacklist=" + blA)
+	baseFwd.Blacklist = globalBL
+
+	// 4a. 存在 -F 时, -L 上显式配置 ?blacklist= (无论有值、无效路径或空值)一律启动报错
+	for _, rawL := range []string{
+		"socks5://:0?blacklist=" + blA,
+		"socks5://:0?blacklist=/nonexistent/path.txt",
+		"socks5://:0?blacklist=",
+	} {
+		nL, err := ParseNode(rawL)
+		if err != nil {
+			t.Fatalf("ParseNode(%q) failed: %v", rawL, err)
+		}
+		if _, err := NewService(nL, baseFwd, RelayOpts{}, defaultSockOpts); err == nil {
+			t.Fatalf("NewService(%q) with -F chain expected error rejecting ?blacklist=", rawL)
+		}
+	}
+
+	// 4b. 存在 -F 且未写 ?blacklist= 时: 自动豁免全局/路由级 Blacklist, 交由远端服务端过滤
+	nodeLFwd, err := ParseNode("socks5://:0")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -473,19 +498,28 @@ func TestBlacklistOnListenAndForwardNodes(t *testing.T) {
 		t.Fatal(err)
 	}
 	fwdChain := svcFwd.handler.(*socks5Handler).chain
+	if !fwdChain.Blacklist.Empty() {
+		t.Fatal("expected forward (-F) chain to exempt global/route blacklist")
+	}
 
-	// 4a. 字面量黑名单 IP: 直接在客户端拒绝, 不拨号上游也不做 DNS 解析
-	if _, err := fwdChain.Dial(context.Background(), "10.9.9.9:80"); !errors.Is(err, errBlacklisted) {
-		t.Fatalf("-F chain expected errBlacklisted for literal IP, got: %v", err)
+	// 纯 IP 目标命中全局黑名单(172.16.0.1)依然放行给上游 -F, 且不触发本地 DNS
+	rcIP, err := fwdChain.Dial(context.Background(), "172.16.0.1:80")
+	if err != nil {
+		t.Fatalf("-F chain literal IP forward failed: %v", err)
+	}
+	dataIP, _ := io.ReadAll(rcIP)
+	rcIP.Close()
+	if string(dataIP) != "OK" {
+		t.Fatalf("literal IP got %q, want OK", string(dataIP))
 	}
 	upMu.Lock()
-	acceptsAfterBlocked := upAccepts
+	gotAtyp, gotHost, gotPort := upGotAtyp, upGotHost, upGotPort
 	upMu.Unlock()
-	if acceptsAfterBlocked != 0 || queryCount() != 0 {
-		t.Fatalf("literal blacklisted IP touched upstream=%d or DNS=%d", acceptsAfterBlocked, queryCount())
+	if gotAtyp != socks.AtypIPv4 || gotHost != "172.16.0.1" || gotPort != 80 {
+		t.Fatalf("upstream received atyp=%d host=%q port=%d, want ipv4 172.16.0.1:80", gotAtyp, gotHost, gotPort)
 	}
 
-	// 4b. 域名目标: 本地不做 DNS 解析(queryCount==0), 原样透传域名给上游 -F
+	// 域名目标同样原样透传给上游 -F, 不做本地 DNS 解析(queryCount==0)
 	rc, err := fwdChain.Dial(context.Background(), "remote-only.corp:443")
 	if err != nil {
 		t.Fatalf("-F chain domain forward failed: %v", err)
@@ -499,11 +533,18 @@ func TestBlacklistOnListenAndForwardNodes(t *testing.T) {
 		t.Fatalf("-F chain leaked DNS query locally (%d queries), want 0", q)
 	}
 	upMu.Lock()
-	gotAtyp, gotHost, gotPort := upGotAtyp, upGotHost, upGotPort
+	gotAtyp, gotHost, gotPort = upGotAtyp, upGotHost, upGotPort
 	upMu.Unlock()
 	if gotAtyp != socks.AtypDomainName || gotHost != "remote-only.corp" || gotPort != 443 {
 		t.Fatalf("upstream received atyp=%d host=%q port=%d, want domain remote-only.corp:443", gotAtyp, gotHost, gotPort)
 	}
+
+	// 4c. 直接调用带 Hops 与 Blacklist 的 Chain.Dial 同样兜底豁免本地黑名单
+	rcDirect, err := baseFwd.Dial(context.Background(), "172.16.0.9:80")
+	if err != nil {
+		t.Fatalf("baseFwd.Dial with Hops expected to bypass local blacklist, got: %v", err)
+	}
+	_ = rcDirect.Close()
 
 	// 5. SOCKS5 服务端命中黑名单返回 RFC 1928 0x02 (ErrConnectionNotAllowed)
 	c1, s1 := tcpLoopbackPair(t)

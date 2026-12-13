@@ -3,7 +3,6 @@ package main
 import (
 	"encoding/base64"
 	"fmt"
-	"net"
 	"net/url"
 	"regexp"
 	"strconv"
@@ -24,8 +23,10 @@ type tcpRemote struct {
 //	scheme://[user:pass@]host:port[/path][?k=v&...]
 type Node struct {
 	Raw    string
-	Scheme string // socks5 | ss | ssc | tcp | http
-	Addr   string // host:port
+	Scheme string // socks5 | ss | tcp | http
+	Addr        string   // 主地址 host:port (等同于 Addrs[0])
+	Addrs       []string // 全部地址列表(支持 ',' 或 '|' 分隔多后端、端口范围及 IPv6 CIDR 网段)
+	dynamicAddr bool     // 包含多地址、端口范围或 IPv6 CIDR 网段(不允许用于 -L 监听端)
 	User   *url.Userinfo
 	Params url.Values
 
@@ -45,8 +46,6 @@ func normalizeScheme(s string) (string, error) {
 		return "socks5", nil
 	case "ss", "shadowsocks":
 		return "ss", nil
-	case "ssc", "sslocal":
-		return "ssc", nil
 	case "tcp":
 		return "tcp", nil
 	case "http", "http-proxy":
@@ -75,17 +74,28 @@ func ParseNode(raw string) (*Node, error) {
 		return nil, fmt.Errorf("%q: %w", raw, err)
 	}
 	s = escapeUserinfo(s)
+	s, specialAddrs, isDynamic, err := splitAuthority(s)
+	if err != nil {
+		return nil, fmt.Errorf("parse %q: %w", raw, err)
+	}
 	u, err := url.Parse(s)
 	if err != nil {
 		return nil, fmt.Errorf("parse %q: %w", raw, err)
 	}
-	n := &Node{Raw: raw, Scheme: scheme, Addr: u.Host, User: u.User, Params: u.Query()}
-	if u.Port() == "" {
-		return nil, fmt.Errorf("%q: missing port", raw)
+	addrs := specialAddrs
+	if len(addrs) == 0 {
+		if u.Port() == "" {
+			return nil, fmt.Errorf("%q: missing port", raw)
+		}
+		if _, err := strconv.ParseUint(u.Port(), 10, 16); err != nil {
+			return nil, fmt.Errorf("%q: invalid port %q", raw, u.Port())
+		}
+		addrs = []string{u.Host}
 	}
+	n := &Node{Raw: raw, Scheme: scheme, Addr: addrs[0], Addrs: addrs, dynamicAddr: isDynamic, User: u.User, Params: u.Query()}
 
 	switch scheme {
-	case "ss", "ssc":
+	case "ss":
 		if n.Method, n.Password, err = ssCredentials(u.User); err != nil {
 			return nil, fmt.Errorf("%q: %w", raw, err)
 		}
@@ -102,22 +112,16 @@ func ParseNode(raw string) (*Node, error) {
 		}
 		c := core.NewTCPClient(cfg)
 		n.ssClient = &c
-		if scheme == "ssc" && n.Params.Get("server") == "" {
-			return nil, fmt.Errorf("%q: ssc requires ?server=host:port", raw)
-		}
 	case "tcp":
 		p := strings.Trim(u.Path, "/")
 		if p != "" {
-			for _, r := range strings.Split(p, ",") {
-				h, portStr, err := net.SplitHostPort(r)
-				if err != nil {
-					return nil, fmt.Errorf("%q: bad remote %q: %w", raw, r, err)
-				}
-				port, err := parsePortNum(portStr)
-				if err != nil || h == "" {
-					return nil, fmt.Errorf("%q: bad remote %q: invalid host or port", raw, r)
-				}
-				n.Remotes = append(n.Remotes, tcpRemote{addr: r, port: port})
+			remotes, err := parseAddrList(p)
+			if err != nil {
+				return nil, fmt.Errorf("%q: %w", raw, err)
+			}
+			for _, r := range remotes {
+				ts, _ := parseTargetSpec(r)
+				n.Remotes = append(n.Remotes, tcpRemote{addr: ts.raw, port: ts.portLo})
 			}
 		}
 	}
@@ -152,16 +156,47 @@ func parseDur(v string) (time.Duration, error) {
 }
 
 // paramDuration 读取查询参数中的时间长度:未出现返回 (0, false, nil),非法值返回错误。
-func (n *Node) paramDuration(key string) (time.Duration, bool, error) {
-	if !n.Params.Has(key) {
-		return 0, false, nil
+func (n *Node) paramDuration(keys ...string) (time.Duration, bool, error) {
+	for _, key := range keys {
+		if !n.Params.Has(key) {
+			continue
+		}
+		v := strings.TrimSpace(n.Params.Get(key))
+		d, err := parseDur(v)
+		if err != nil {
+			return 0, false, fmt.Errorf("invalid %s %q: %w", key, v, err)
+		}
+		return d, true, nil
 	}
-	v := strings.TrimSpace(n.Params.Get(key))
-	d, err := parseDur(v)
-	if err != nil {
-		return 0, false, fmt.Errorf("invalid %s %q: %w", key, v, err)
+	return 0, false, nil
+}
+
+// paramString 读取字符串查询参数:未出现返回 ("", false)。
+func (n *Node) paramString(keys ...string) (string, bool) {
+	for _, key := range keys {
+		if !n.Params.Has(key) {
+			continue
+		}
+		return strings.TrimSpace(n.Params.Get(key)), true
 	}
-	return d, true, nil
+	return "", false
+}
+
+// paramJoined 合并同名可重复查询参数(逗号连接):未出现返回 ("", false)。
+func (n *Node) paramJoined(keys ...string) (string, bool) {
+	var vals []string
+	found := false
+	for _, key := range keys {
+		if !n.Params.Has(key) {
+			continue
+		}
+		found = true
+		vals = append(vals, n.Params[key]...)
+	}
+	if !found {
+		return "", false
+	}
+	return joinParamValues(vals), true
 }
 
 // paramBool 读取布尔查询参数:未出现返回 (false, false, nil);
@@ -198,16 +233,19 @@ type ssPadConfig struct {
 }
 
 // paramInt 读取整数查询参数:未出现返回 (0, false, nil)。
-func (n *Node) paramInt(key string) (int, bool, error) {
-	if !n.Params.Has(key) {
-		return 0, false, nil
+func (n *Node) paramInt(keys ...string) (int, bool, error) {
+	for _, key := range keys {
+		if !n.Params.Has(key) {
+			continue
+		}
+		v := strings.TrimSpace(n.Params.Get(key))
+		i, err := strconv.Atoi(v)
+		if err != nil {
+			return 0, false, fmt.Errorf("invalid %s %q: %w", key, v, err)
+		}
+		return i, true, nil
 	}
-	v := strings.TrimSpace(n.Params.Get(key))
-	i, err := strconv.Atoi(v)
-	if err != nil {
-		return 0, false, fmt.Errorf("invalid %s %q: %w", key, v, err)
-	}
-	return i, true, nil
+	return 0, false, nil
 }
 
 func parseSSPadConfig(n *Node) (ssPadConfig, error) {
@@ -289,8 +327,65 @@ func applySSPad(ciph core.ShadowCipher, pad ssPadConfig) error {
 	return p.SetPadConfig(pad.Enabled, pad.PadChunks, pad.MinPad, pad.MaxPad)
 }
 
-// hostPortRe 匹配 '@' 之后的 "host:port[/path][?query]" 部分(host 可为空或 [IPv6])。
-var hostPortRe = regexp.MustCompile(`^(\[[0-9A-Fa-f:.%A-Za-z]*\]|[^:/?#@\[\]]*):[0-9]+([/?#].*)?$`)
+// hostPortRe 匹配 '@' 之后的 "host:port[-port2][,|...][/path][?query]" 部分(支持 [IPv6] 与 [IPv6/prefix],首 host 可为空)。
+var hostPortRe = regexp.MustCompile(`^(\[[0-9A-Fa-f:.%A-Za-z]+(/[0-9]{1,3})?\]|[^:/?#@\[\],|]*):[0-9]+(-[0-9]+)?([,|](\[[0-9A-Fa-f:.%A-Za-z]+(/[0-9]{1,3})?\]|[^:/?#@\[\],|]+):[0-9]+(-[0-9]+)?)*([/?#].*)?$`)
+
+func hasPortRangeSuffix(hostPart string) bool {
+	colon := strings.LastIndexByte(hostPart, ':')
+	if colon < 0 {
+		return false
+	}
+	if bracket := strings.LastIndexByte(hostPart, ']'); bracket >= 0 && colon < bracket {
+		return false
+	}
+	return strings.ContainsRune(hostPart[colon+1:], '-')
+}
+
+// splitAuthority 在 url.Parse 之前识别多后端地址、端口范围(lo-hi)或 IPv6 CIDR 网段([prefix/len]:port):
+//   - 扫描 authority 边界时忽略方括号 [...] 内部的 '/';
+//   - 若包含上述扩展语法,用 parseAddrList 校验提取全部地址并将 authority 临时替换为占位地址供 url.Parse 提取 user/path/query。
+func splitAuthority(escaped string) (string, []string, bool, error) {
+	idx := strings.Index(escaped, "://")
+	if idx < 0 {
+		return escaped, nil, false, nil
+	}
+	rest := escaped[idx+3:]
+	authEnd := len(rest)
+	inBracket := false
+	for k := 0; k < len(rest); k++ {
+		switch rest[k] {
+		case '[':
+			inBracket = true
+		case ']':
+			inBracket = false
+		case '/', '?', '#':
+			if !inBracket {
+				authEnd = k
+				k = len(rest)
+			}
+		}
+	}
+	authority := rest[:authEnd]
+	tail := rest[authEnd:]
+
+	userPart := ""
+	hostPart := authority
+	if at := strings.LastIndexByte(authority, '@'); at >= 0 {
+		userPart = authority[:at+1]
+		hostPart = authority[at+1:]
+	}
+	needsSpecial := strings.ContainsAny(hostPart, ",|") ||
+		hasPortRangeSuffix(hostPart) ||
+		(strings.HasPrefix(hostPart, "[") && strings.ContainsRune(hostPart, '/'))
+	if !needsSpecial {
+		return escaped, nil, false, nil
+	}
+	addrs, err := parseAddrList(hostPart)
+	if err != nil {
+		return "", nil, false, err
+	}
+	return escaped[:idx+3] + userPart + "127.0.0.1:1" + tail, addrs, true, nil
+}
 
 // escapeUserinfo 在 url.Parse 之前对 "scheme://user:password@host:port" 的 user/password 做
 // 幂等的 URL 编码,使密码里可以直接包含 @ : / ? # % 等字符而不破坏解析:

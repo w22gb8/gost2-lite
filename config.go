@@ -22,6 +22,7 @@ type RouteDefaults struct {
 	Bind           BindOpts
 	Splice         bool
 	Blacklist      string
+	Backend        BackendOpts
 }
 
 // RouteConfig 与 gost v2 的 route 结构一致:
@@ -56,6 +57,27 @@ type RouteConfig struct {
 	Mark      *SockMark `json:"mark"`
 	// 目标 IP/网段黑名单配置文件路径
 	Blacklist *string `json:"blacklist"`
+	// 后端多节点负载均衡、后台 TCP 在线检测与域名解析缓存
+	LB                   *string   `json:"lb"`
+	ConnectTimeout       *Duration `json:"connect_timeout"`
+	ConnectTimeoutHyphen *Duration `json:"connect-timeout"`
+	CheckInterval        *Duration `json:"check_interval"`
+	CheckIntervalHyphen *Duration `json:"check-interval"`
+	CheckTimeout        *Duration `json:"check_timeout"`
+	CheckTimeoutHyphen  *Duration `json:"check-timeout"`
+	CheckFall           *int      `json:"check_fall"`
+	CheckFallHyphen     *int      `json:"check-fall"`
+	CheckRise           *int      `json:"check_rise"`
+	CheckRiseHyphen     *int      `json:"check-rise"`
+	CheckRST            *bool     `json:"check_rst"`
+	CheckRSTHyphen      *bool     `json:"check-rst"`
+	IPv6Rand            *int      `json:"ipv6_rand"`
+	IPv6RandHyphen      *int      `json:"ipv6-rand"`
+	DNS                 *string   `json:"dns"`
+	DNSTimeout          *Duration `json:"dns_timeout"`
+	DNSTimeoutHyphen    *Duration `json:"dns-timeout"`
+	DNSTTL              *Duration `json:"dns_ttl"`
+	DNSTTLHyphen        *Duration `json:"dns-ttl"`
 }
 
 // apply 将 r 中显式设置的字段覆写到 d;skip 非 nil 时跳过对应键(用于避免顶层默认覆盖命令行显式参数)。
@@ -117,6 +139,75 @@ func (r *RouteConfig) apply(d RouteDefaults, skip map[string]bool) RouteDefaults
 	}
 	if r.Blacklist != nil && !skip["blacklist"] {
 		d.Blacklist = *r.Blacklist
+	}
+	if r.LB != nil && !skip["lb"] {
+		d.Backend.LB = *r.LB
+	}
+	if !skip["connect-timeout"] {
+		if r.ConnectTimeout != nil {
+			d.Backend.ConnectTimeout = time.Duration(*r.ConnectTimeout)
+		} else if r.ConnectTimeoutHyphen != nil {
+			d.Backend.ConnectTimeout = time.Duration(*r.ConnectTimeoutHyphen)
+		}
+	}
+	if !skip["check-interval"] {
+		if r.CheckInterval != nil {
+			d.Backend.CheckInterval = time.Duration(*r.CheckInterval)
+		} else if r.CheckIntervalHyphen != nil {
+			d.Backend.CheckInterval = time.Duration(*r.CheckIntervalHyphen)
+		}
+	}
+	if !skip["check-timeout"] {
+		if r.CheckTimeout != nil {
+			d.Backend.CheckTimeout = time.Duration(*r.CheckTimeout)
+		} else if r.CheckTimeoutHyphen != nil {
+			d.Backend.CheckTimeout = time.Duration(*r.CheckTimeoutHyphen)
+		}
+	}
+	if !skip["check-fall"] {
+		if r.CheckFall != nil {
+			d.Backend.CheckFall = *r.CheckFall
+		} else if r.CheckFallHyphen != nil {
+			d.Backend.CheckFall = *r.CheckFallHyphen
+		}
+	}
+	if !skip["check-rise"] {
+		if r.CheckRise != nil {
+			d.Backend.CheckRise = *r.CheckRise
+		} else if r.CheckRiseHyphen != nil {
+			d.Backend.CheckRise = *r.CheckRiseHyphen
+		}
+	}
+	if !skip["check-rst"] {
+		if r.CheckRST != nil {
+			d.Backend.CheckRST = *r.CheckRST
+		} else if r.CheckRSTHyphen != nil {
+			d.Backend.CheckRST = *r.CheckRSTHyphen
+		}
+	}
+	if !skip["ipv6-rand"] {
+		if r.IPv6Rand != nil {
+			d.Backend.IPv6Rand = *r.IPv6Rand
+		} else if r.IPv6RandHyphen != nil {
+			d.Backend.IPv6Rand = *r.IPv6RandHyphen
+		}
+	}
+	if r.DNS != nil && !skip["dns"] {
+		d.Backend.DNS = *r.DNS
+	}
+	if !skip["dns-timeout"] {
+		if r.DNSTimeout != nil {
+			d.Backend.DNSTimeout = time.Duration(*r.DNSTimeout)
+		} else if r.DNSTimeoutHyphen != nil {
+			d.Backend.DNSTimeout = time.Duration(*r.DNSTimeoutHyphen)
+		}
+	}
+	if !skip["dns-ttl"] {
+		if r.DNSTTL != nil {
+			d.Backend.DNSTTL = time.Duration(*r.DNSTTL)
+		} else if r.DNSTTLHyphen != nil {
+			d.Backend.DNSTTL = time.Duration(*r.DNSTTLHyphen)
+		}
 	}
 	return d
 }

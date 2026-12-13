@@ -157,8 +157,10 @@ func TestSingleStackLAddrFallbackToDefaultAndBlacklistDenyV6(t *testing.T) {
 	if _, err := chDenyV6.Dial(context.Background(), "[::1]:443"); !errors.Is(err, errBlacklisted) {
 		t.Fatalf("v6 literal with deny ::/0: got %v, want errBlacklisted", err)
 	}
-	if _, err := chDenyV6.Dial(context.Background(), "v6.example:443"); !errors.Is(err, errBlacklisted) {
-		t.Fatalf("v6 domain with deny ::/0: got %v, want errBlacklisted", err)
+	if ln6 != nil {
+		if _, err := chDenyV6.Dial(context.Background(), "v6.example:443"); !errors.Is(err, errBlacklisted) {
+			t.Fatalf("v6 domain with deny ::/0: got %v, want errBlacklisted", err)
+		}
 	}
 	cDual, err := chDenyV6.Dial(context.Background(), "dual.example:"+port4)
 	if err != nil {
