@@ -126,9 +126,9 @@ func TestLoadIPBlacklistAndMatch(t *testing.T) {
 192.168.0.0/24
 192.168.1.0/24 # 与前一条相邻, 合并为 192.168.0.0 - 192.168.1.255
 ::1
-[fe80::1]
+fe80::1
 fc00::/7 # IPv6 ULA
-::ffff:172.16.0.0/108 # 映射到 IPv4 172.16.0.0/12
+172.16.0.0/12
 `)
 
 	bl, err := LoadIPBlacklist(p)
@@ -182,6 +182,11 @@ fc00::/7 # IPv6 ULA
 	badPath := writeTempBlacklist(t, "bad.txt", "127.0.0.1\nnot-an-ip\n")
 	if _, err := LoadIPBlacklist(badPath); err == nil || !strings.Contains(err.Error(), ":2:") {
 		t.Fatalf("expected line-2 parse error, got: %v", err)
+	}
+	for _, badTok := range []string{"[fe80::1]", "fe80::1%eth0", "::ffff:192.0.2.1", "::ffff:172.16.0.0/108", "::ffff:192.0.2.0/80"} {
+		if _, err := parseBlacklistToken(badTok); err == nil {
+			t.Fatalf("parseBlacklistToken(%q) expected error for non-standard IP/CIDR", badTok)
+		}
 	}
 }
 
@@ -575,7 +580,7 @@ func TestBlacklistAllowDenyPrefixesAndBoundaries(t *testing.T) {
 ALLOW 127.0.0.80
 allow 192.168.1.10, 192.168.1.20
 allow 10.0.10.0/28
-allow fd00::1, [fe80::10]
+allow fd00::1, fe80::10
 
 deny 127.0.0.0/8
 DENY 10.0.0.0/8, 192.168.0.0/16

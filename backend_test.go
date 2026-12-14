@@ -26,7 +26,7 @@ func TestParseMultiAddrAndDynamicTargets(t *testing.T) {
 	}
 
 	// 单节点 IPv6 网段 + 端口范围 + 密码含特殊字符
-	nV6, err := ParseNode("ss://aes-256-gcm:p@ss/w,d@[2001:db8::/64]:10000-20000?ipv6_rand=4&check_rst=true&check_interval=0")
+	nV6, err := ParseNode("ss://aes-256-gcm:p@ss/w,d@[2001:db8::/64]:10000-20000?ipv6-rand=4&check-rst=true&check-interval=0")
 	if err != nil {
 		t.Fatalf("ParseNode ipv6 cidr + port range failed: %v", err)
 	}
@@ -85,6 +85,8 @@ func TestParseMultiAddrAndDynamicTargets(t *testing.T) {
 		"bad host:80",
 		"example.com:80\x00",
 		"10.0.0.1:+80",
+		"[::ffff:10.0.0.1]:80",
+		"[fe80::1%eth0]:80",
 	} {
 		if _, err := parseTargetSpec(bad); err == nil {
 			t.Fatalf("parseTargetSpec(%q) expected error", bad)
@@ -92,7 +94,7 @@ func TestParseMultiAddrAndDynamicTargets(t *testing.T) {
 	}
 
 	// tcp:// 端口转发支持 IPv6 CIDR 与端口范围
-	tcpNode, err := ParseNode("tcp://:0/[2001:db8::/64]:10000-20000|10.0.0.2:80-90?lb=rr&ipv6_rand=4")
+	tcpNode, err := ParseNode("tcp://:0/[2001:db8::/64]:10000-20000|10.0.0.2:80-90?lb=rr&ipv6-rand=4")
 	if err != nil {
 		t.Fatalf("ParseNode tcp cidr remotes failed: %v", err)
 	}
@@ -281,10 +283,10 @@ func TestRandomTargetPortAndIPv6SuffixModes(t *testing.T) {
 			t.Fatalf("expected validate error for ipv6-rand=%d", badVal)
 		}
 	}
-	if _, err := NewChain([]string{"socks5://[2001:db8::/64]:1080?ipv6_rand=-1"}, 0); err == nil {
+	if _, err := NewChain([]string{"socks5://[2001:db8::/64]:1080?ipv6-rand=-1"}, 0); err == nil {
 		t.Fatal("expected error for negative ipv6_rand in URL")
 	}
-	if _, err := NewChain([]string{"socks5://[2001:db8::/64]:1080?ipv6_rand=once"}, 0); err == nil {
+	if _, err := NewChain([]string{"socks5://[2001:db8::/64]:1080?ipv6-rand=once"}, 0); err == nil {
 		t.Fatal("expected error for non-integer ipv6_rand in URL")
 	}
 }
@@ -353,8 +355,10 @@ func TestCheckRSTTerminatesProbeWithReset(t *testing.T) {
 		readErrCh <- err
 	}()
 
+	if !defaultBackendOpts.CheckRST {
+		t.Fatal("expected defaultBackendOpts.CheckRST to be true")
+	}
 	opts := defaultBackendOpts
-	opts.CheckRST = true
 	opts.CheckTimeout = time.Second
 	pool, err := newBackendPool([]string{ln.Addr().String()}, opts, nil, true, nil)
 	if err != nil {
@@ -384,8 +388,25 @@ func TestParseDNSServers(t *testing.T) {
 			t.Fatalf("idx %d: got %q, want %q", i, got[i], want[i])
 		}
 	}
-	if _, err := parseDNSServers("bad_dns_no_port"); err == nil {
-		t.Fatal("expected error for invalid dns server")
+	for _, bad := range []string{
+		"bad_dns_no_port",
+		"1.1.1.1: 53",
+		"1.1.1.1:+53",
+		"fe80::1",
+		"fe80::1%eth0",
+		"[fe80::1]:53",
+		"[fe80::1%eth0]:53",
+		"[1.1.1.1]:53",
+		"[1.1.1.1]",
+		"ff02::1",
+		"[ff02::1]:53",
+		"::ffff:1.1.1.1",
+		"[::ffff:1.1.1.1]:53",
+		"dns.google:53",
+	} {
+		if _, err := parseDNSServers(bad); err == nil {
+			t.Fatalf("parseDNSServers(%q) expected error, got nil", bad)
+		}
 	}
 }
 
@@ -776,7 +797,7 @@ func TestSingleDomainBackgroundResolveCacheAndReresolveOnFail(t *testing.T) {
 		t.Fatalf("expected immediate re-resolve to 127.0.0.2:%s, got %q (err=%v)", portStr, got, err)
 	}
 
-	nL, err := ParseNode("tcp://127.0.0.1:0/ddns.test:" + portStr + "?dns=" + dnsSrv.addr() + "&dns_ttl=10m&check_interval=40ms&check_timeout=100ms")
+	nL, err := ParseNode("tcp://127.0.0.1:0/ddns.test:" + portStr + "?dns=" + dnsSrv.addr() + "&dns-ttl=10m&check-interval=40ms&check-timeout=100ms")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1204,8 +1225,8 @@ func TestTCPForwardExemptsBlacklist(t *testing.T) {
 		"internal.test": {netip.MustParseAddr("127.0.0.1")},
 	})
 	for _, query := range []string{
-		"?dns=" + dnsSrv.addr() + "&check_interval=40ms&check_timeout=100ms",
-		"?dns=" + dnsSrv.addr() + "&check_interval=0",
+		"?dns=" + dnsSrv.addr() + "&check-interval=40ms&check-timeout=100ms",
+		"?dns=" + dnsSrv.addr() + "&check-interval=0",
 	} {
 		nDom, err := ParseNode("tcp://127.0.0.1:0/internal.test:" + portStr + query)
 		if err != nil {

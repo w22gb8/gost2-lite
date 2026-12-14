@@ -50,21 +50,19 @@ func (s LBStrategy) String() string {
 
 func parseLBStrategy(s string) (LBStrategy, error) {
 	switch strings.ToLower(strings.TrimSpace(s)) {
-	case "", "failover", "priority", "order", "first":
+	case "", "failover":
 		return LBFailover, nil
-	case "rr", "roundrobin", "round-robin", "round_robin":
+	case "rr":
 		return LBRoundRobin, nil
-	case "random", "rand":
+	case "random":
 		return LBRandom, nil
 	default:
 		return LBFailover, fmt.Errorf("invalid lb strategy %q (expected failover, rr, or random)", s)
 	}
 }
 
-// generateIPv6Pool 在 IPv6 CIDR 网段内预生成 count 个去重随机 IP:
-//   - 小前缀容量不足时自动按 2^(128-prefixLen) 截断,避免碰撞死循环;
-//   - 高密度小前缀(hostBits <= 16 且 count >= 容量一半)直接枚举并做部分 Fisher-Yates 洗牌,保证 O(总容量) 均匀无碰撞;
-//   - 大前缀或稀疏采样使用 map 去重随机抽取(密度 < 50%,期望每地址尝试 < 2 次)。
+// generateIPv6Pool 在 IPv6 CIDR 网段内预生成 count 个去重随机 IP;
+// 若前缀可用地址数小于 count, 自动截断为网段容量避免死循环。
 func generateIPv6Pool(p netip.Prefix, count int) []netip.Addr {
 	if count <= 0 {
 		return nil
@@ -75,29 +73,8 @@ func generateIPv6Pool(p netip.Prefix, count int) []netip.Addr {
 		return []netip.Addr{p.Addr()}
 	}
 	if hostBits < 63 {
-		capacity := uint64(1) << hostBits
-		if uint64(count) > capacity {
+		if capacity := uint64(1) << hostBits; uint64(count) > capacity {
 			count = int(capacity)
-		}
-	}
-	if hostBits <= 16 {
-		total := 1 << hostBits
-		if count*2 >= total {
-			base := p.Addr().As16()
-			lo16 := binary.BigEndian.Uint16(base[14:16])
-			all := make([]netip.Addr, total)
-			for off := 0; off < total; off++ {
-				a := base
-				binary.BigEndian.PutUint16(a[14:16], lo16|uint16(off))
-				all[off] = netip.AddrFrom16(a)
-			}
-			for i := 0; i < count; i++ {
-				j := i + rand.IntN(total-i)
-				all[i], all[j] = all[j], all[i]
-			}
-			out := make([]netip.Addr, count)
-			copy(out, all[:count])
-			return out
 		}
 	}
 	seen := make(map[netip.Addr]struct{}, count)
@@ -186,7 +163,7 @@ var defaultBackendOpts = BackendOpts{
 	CheckTimeout:  defaultCheckTimeout,
 	CheckFall:     defaultCheckFall,
 	CheckRise:     defaultCheckRise,
-	CheckRST:      false,
+	CheckRST:      true,
 	IPv6Rand:      0,
 	DNSTimeout:    defaultDNSTimeout,
 	DNSTTL:        defaultDNSTTL,
@@ -246,37 +223,37 @@ func (o BackendOpts) applyNodeParams(n *Node) (BackendOpts, error) {
 		}
 		o.LB = v
 	}
-	if d, ok, err := n.paramDuration("connect_timeout", "connect-timeout"); err != nil {
+	if d, ok, err := n.paramDuration("connect-timeout"); err != nil {
 		return o, err
 	} else if ok {
 		o.ConnectTimeout = d
 	}
-	if d, ok, err := n.paramDuration("check_interval", "check-interval", "interval"); err != nil {
+	if d, ok, err := n.paramDuration("check-interval"); err != nil {
 		return o, err
 	} else if ok {
 		o.CheckInterval = d
 	}
-	if d, ok, err := n.paramDuration("check_timeout", "check-timeout"); err != nil {
+	if d, ok, err := n.paramDuration("check-timeout"); err != nil {
 		return o, err
 	} else if ok {
 		o.CheckTimeout = d
 	}
-	if v, ok, err := n.paramInt("check_fall", "check-fall", "fall"); err != nil {
+	if v, ok, err := n.paramInt("check-fall"); err != nil {
 		return o, err
 	} else if ok {
 		o.CheckFall = v
 	}
-	if v, ok, err := n.paramInt("check_rise", "check-rise", "rise"); err != nil {
+	if v, ok, err := n.paramInt("check-rise"); err != nil {
 		return o, err
 	} else if ok {
 		o.CheckRise = v
 	}
-	if b, ok, err := n.paramBool("check_rst", "check-rst"); err != nil {
+	if b, ok, err := n.paramBool("check-rst"); err != nil {
 		return o, err
 	} else if ok {
 		o.CheckRST = b
 	}
-	if v, ok, err := n.paramInt("ipv6_rand", "ipv6-rand"); err != nil {
+	if v, ok, err := n.paramInt("ipv6-rand"); err != nil {
 		return o, err
 	} else if ok {
 		o.IPv6Rand = v
@@ -287,12 +264,12 @@ func (o BackendOpts) applyNodeParams(n *Node) (BackendOpts, error) {
 		}
 		o.DNS = v
 	}
-	if d, ok, err := n.paramDuration("dns_timeout", "dns-timeout"); err != nil {
+	if d, ok, err := n.paramDuration("dns-timeout"); err != nil {
 		return o, err
 	} else if ok {
 		o.DNSTimeout = d
 	}
-	if d, ok, err := n.paramDuration("dns_ttl", "dns-ttl"); err != nil {
+	if d, ok, err := n.paramDuration("dns-ttl"); err != nil {
 		return o, err
 	} else if ok {
 		o.DNSTTL = d
@@ -300,7 +277,7 @@ func (o BackendOpts) applyNodeParams(n *Node) (BackendOpts, error) {
 	return o, nil
 }
 
-// parseDNSServers 解析逗号或 '|' 分隔的 DNS 服务器列表(未写端口时默认 :53)。
+// parseDNSServers 解析逗号或 '|' 分隔的标准 IPv4/IPv6 DNS 服务器列表(未写端口时默认 :53)。
 func parseDNSServers(raw string) ([]string, error) {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
@@ -313,23 +290,36 @@ func parseDNSServers(raw string) ([]string, error) {
 		if tok == "" {
 			continue
 		}
-		var normalized string
-		unbracketed := strings.TrimSuffix(strings.TrimPrefix(tok, "["), "]")
-		if ip, err := netip.ParseAddr(unbracketed); err == nil {
-			if ip.Zone() != "" {
-				return nil, fmt.Errorf("invalid dns server %q: IPv6 zone is not supported", tok)
+		if !isValidHost(tok) {
+			return nil, fmt.Errorf("invalid dns server %q", tok)
+		}
+		var (
+			ip   netip.Addr
+			port uint16 = 53
+			err  error
+		)
+		if ip, err = parseStdIP(tok); err != nil {
+			h, p, serr := net.SplitHostPort(tok)
+			if serr != nil {
+				return nil, fmt.Errorf("invalid dns server %q (expected ip or ip:port)", tok)
 			}
-			normalized = net.JoinHostPort(ip.Unmap().String(), "53")
-		} else {
-			h, p, err := net.SplitHostPort(tok)
-			if err != nil || h == "" {
-				return nil, fmt.Errorf("invalid dns server %q (expected ip or host:port)", tok)
-			}
-			if _, err := parsePortNum(p); err != nil {
+			if ip, err = parseStdIP(h); err != nil {
 				return nil, fmt.Errorf("invalid dns server %q: %w", tok, err)
 			}
-			normalized = net.JoinHostPort(h, p)
+			if strings.HasPrefix(tok, "[") && !ip.Is6() {
+				return nil, fmt.Errorf("invalid dns server %q: invalid IPv6 host %q", tok, h)
+			}
+			if port, err = parsePortNum(p); err != nil {
+				return nil, fmt.Errorf("invalid dns server %q: %w", tok, err)
+			}
 		}
+		if ip.Is6() && ip.IsLinkLocalUnicast() {
+			return nil, fmt.Errorf("invalid dns server %q: link-local IPv6 address is not supported", tok)
+		}
+		if ip.IsMulticast() {
+			return nil, fmt.Errorf("invalid dns server %q: multicast address is not supported", tok)
+		}
+		normalized := net.JoinHostPort(ip.String(), strconv.Itoa(int(port)))
 		if !seen[normalized] {
 			seen[normalized] = true
 			out = append(out, normalized)
@@ -410,26 +400,26 @@ func parseTargetSpec(raw string) (targetSpec, error) {
 		if !bracketed {
 			return targetSpec{}, fmt.Errorf("bad address %q: IPv6 CIDR must be in brackets, e.g. [2001:db8::/64]:%s", raw, portPart)
 		}
-		p, err := netip.ParsePrefix(h)
-		if err != nil {
-			return targetSpec{}, fmt.Errorf("bad address %q: invalid CIDR %q: %w", raw, h, err)
-		}
-		if !p.Addr().Is6() || p.Addr().Is4In6() {
-			return targetSpec{}, fmt.Errorf("bad address %q: only IPv6 CIDR prefix is supported", raw)
+		p, err := parseStdCIDR(h)
+		if err != nil || !p.Addr().Is6() {
+			return targetSpec{}, fmt.Errorf("bad address %q: invalid IPv6 CIDR %q", raw, h)
 		}
 		ts.isIPv6CIDR = true
-		ts.ipv6Prefix = p.Masked()
+		ts.ipv6Prefix = p
 		return ts, nil
 	}
 
 	if bracketed {
-		ip, err := netip.ParseAddr(h)
+		ip, err := parseStdIP(h)
 		if err != nil || !ip.Is6() {
 			return targetSpec{}, fmt.Errorf("bad address %q: invalid IPv6 host %q", raw, h)
 		}
 		return ts, nil
 	}
 
+	if strings.ContainsRune(h, ':') {
+		return targetSpec{}, fmt.Errorf("bad address %q: IPv6 host must be in brackets", raw)
+	}
 	ts.isDomain = isDomainHost(h)
 	return ts, nil
 }
@@ -673,7 +663,9 @@ func (p *backendPool) needsLifecycle() bool {
 	if p == nil {
 		return false
 	}
-	return p.bgCheck || p.hasFixedIPv6() || (p.directProbe && p.opts.CheckInterval == 0 && (len(p.nodes) > 1 || p.hasDomain() || p.hasIPv6CIDR()))
+	return p.bgCheck || p.hasFixedIPv6() ||
+		(p.directProbe && p.opts.CheckInterval == 0 && (len(p.nodes) > 1 || p.hasDomain() || p.hasIPv6CIDR())) ||
+		(!p.directProbe && len(p.nodes) > 1 && p.lb == LBFailover)
 }
 
 // Start 以引用计数方式启动后台解析与 TCP 探活协程(或打印一次静态配置摘要),多服务共享同一池时只执行一次。
@@ -695,6 +687,8 @@ func (p *backendPool) Start() {
 	if !p.bgCheck {
 		if p.directProbe && p.opts.CheckInterval == 0 {
 			log.Printf("backend check disabled (check-interval=0, all targets always UP): targets=[%s] lb=%s", p.addrsLabel(), p.lb)
+		} else if !p.directProbe && len(p.nodes) > 1 && p.lb == LBFailover {
+			log.Printf("backend warning: remote multi-target [%s] uses lb=failover without local healthcheck (secondary targets will not be used over 0-RTT tunnels or multi-hop chains; consider lb=rr or lb=random)", p.addrsLabel())
 		}
 		p.mu.Unlock()
 		return
@@ -702,19 +696,16 @@ func (p *backendPool) Start() {
 	ctx, cancel := context.WithCancel(context.Background())
 	p.cancel = cancel
 
-	extra := ""
-	if p.opts.CheckRST {
-		extra += " rst=true"
-	}
+	extra := fmt.Sprintf(" rst=%v", p.opts.CheckRST)
 	if p.hasIPv6CIDR() {
-		extra += fmt.Sprintf(" ipv6_rand=%d", p.opts.IPv6Rand)
+		extra += fmt.Sprintf(" ipv6-rand=%d", p.opts.IPv6Rand)
 	}
 	if p.hasDomain() {
 		dnsLabel := "system"
 		if len(p.dnsServers) > 0 {
 			dnsLabel = strings.Join(p.dnsServers, ",")
 		}
-		log.Printf("backend check started: targets=[%s] lb=%s interval=%s timeout=%s fall=%d rise=%d%s dns=%s dns_timeout=%s dns_ttl=%s",
+		log.Printf("backend check started: targets=[%s] lb=%s interval=%s timeout=%s fall=%d rise=%d%s dns=%s dns-timeout=%s dns-ttl=%s",
 			p.addrsLabel(), p.lb, p.opts.CheckInterval, p.opts.CheckTimeout, p.opts.CheckFall, p.opts.CheckRise,
 			extra, dnsLabel, p.opts.DNSTimeout, p.opts.DNSTTL)
 	} else {

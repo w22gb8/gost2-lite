@@ -65,15 +65,16 @@ func parseLAddrs(raw string) (v4, v6 netip.Addr, err error) {
 		if tok == "" {
 			continue
 		}
-		host := strings.TrimSuffix(strings.TrimPrefix(tok, "["), "]")
-		ip, perr := netip.ParseAddr(host)
+		ip, perr := parseStdIP(tok)
 		if perr != nil {
-			return netip.Addr{}, netip.Addr{}, fmt.Errorf("laddr %q: not an IP address", tok)
+			return netip.Addr{}, netip.Addr{}, fmt.Errorf("laddr %q: %w", tok, perr)
 		}
-		if ip.Zone() != "" {
-			return netip.Addr{}, netip.Addr{}, fmt.Errorf("laddr %q: IPv6 zone is not supported", tok)
+		if ip.Is6() && ip.IsLinkLocalUnicast() {
+			return netip.Addr{}, netip.Addr{}, fmt.Errorf("laddr %q: link-local IPv6 address is not supported", tok)
 		}
-		ip = ip.Unmap()
+		if ip.IsMulticast() {
+			return netip.Addr{}, netip.Addr{}, fmt.Errorf("laddr %q: multicast address is not supported", tok)
+		}
 		if ip.Is4() {
 			if v4.IsValid() {
 				return netip.Addr{}, netip.Addr{}, fmt.Errorf("laddr %q: duplicate IPv4 address", raw)

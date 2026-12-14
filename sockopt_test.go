@@ -361,21 +361,21 @@ func TestParseSSPadConfigDefaults(t *testing.T) {
 		wantError bool
 	}{
 		{query: "", want: ssPadConfig{}},
-		{query: "?ext_pad", want: ssPadConfig{Enabled: true, PadChunks: 8, MinPad: 64, MaxPad: 900}},
-		{query: "?ext_pad=true", want: ssPadConfig{Enabled: true, PadChunks: 8, MinPad: 64, MaxPad: 900}},
-		{query: "?ext_pad=1&max_pad=512", want: ssPadConfig{Enabled: true, PadChunks: 8, MinPad: 64, MaxPad: 512}},
-		{query: "?ext_pad=true&max_pad=32", want: ssPadConfig{Enabled: true, PadChunks: 8, MinPad: 32, MaxPad: 32}},
-		{query: "?ext_pad=true&pad_chunks=4", want: ssPadConfig{Enabled: true, PadChunks: 4, MinPad: 64, MaxPad: 900}},
-		{query: "?ext_pad=true&pad_chunks=0", want: ssPadConfig{Enabled: true, PadChunks: 0, MinPad: 0, MaxPad: 0}},
-		{query: "?pad_chunks=5", want: ssPadConfig{Enabled: true, PadChunks: 5, MinPad: 64, MaxPad: 900}},
-		{query: "?ext_pad=false", want: ssPadConfig{}},
-		{query: "?ext_pad=false&pad_chunks=4", wantError: true},
-		{query: "?ext_pad=false&max_pad=200", wantError: true},
-		{query: "?ext_pad=true&pad_chunks=0&min_pad=64", wantError: true},
-		{query: "?ext_pad=true&max_pad=0", wantError: true},
-		{query: "?ext_pad=true&pad_chunks=8&max_pad=0", wantError: true},
-		{query: "?pad_chunks=4&max_pad=0", wantError: true},
-		{query: "?min_pad=64", wantError: true},
+		{query: "?ext-pad", want: ssPadConfig{Enabled: true, PadChunks: 8, MinPad: 64, MaxPad: 900}},
+		{query: "?ext-pad=true", want: ssPadConfig{Enabled: true, PadChunks: 8, MinPad: 64, MaxPad: 900}},
+		{query: "?ext-pad=1&max-pad=512", want: ssPadConfig{Enabled: true, PadChunks: 8, MinPad: 64, MaxPad: 512}},
+		{query: "?ext-pad=true&max-pad=32", want: ssPadConfig{Enabled: true, PadChunks: 8, MinPad: 32, MaxPad: 32}},
+		{query: "?ext-pad=true&pad-chunks=4", want: ssPadConfig{Enabled: true, PadChunks: 4, MinPad: 64, MaxPad: 900}},
+		{query: "?ext-pad=true&pad-chunks=0", want: ssPadConfig{Enabled: true, PadChunks: 0, MinPad: 0, MaxPad: 0}},
+		{query: "?pad-chunks=5", want: ssPadConfig{Enabled: true, PadChunks: 5, MinPad: 64, MaxPad: 900}},
+		{query: "?ext-pad=false", want: ssPadConfig{}},
+		{query: "?ext-pad=false&pad-chunks=4", wantError: true},
+		{query: "?ext-pad=false&max-pad=200", wantError: true},
+		{query: "?ext-pad=true&pad-chunks=0&min-pad=64", wantError: true},
+		{query: "?ext-pad=true&max-pad=0", wantError: true},
+		{query: "?ext-pad=true&pad-chunks=8&max-pad=0", wantError: true},
+		{query: "?pad-chunks=4&max-pad=0", wantError: true},
+		{query: "?min-pad=64", wantError: true},
 	}
 
 	for _, tc := range cases {
@@ -408,13 +408,13 @@ func TestNewServiceInvalidQueryParams(t *testing.T) {
 		"socks5://:1080?timeout=10x",
 		"socks5://:1080?timeout=",
 		"socks5://:1080?idle=bad",
-		"socks5://:1080?close_up_timeout=bad",
-		"socks5://:1080?close_down_timeout=bad",
-		"socks5://:1080?first_write_wait=bad",
-		"socks5://:1080?keepalive_idle=bad",
-		"socks5://:1080?keepalive_time=bad",
-		"socks5://:1080?keepalive_cnt=abc",
-		"socks5://:1080?user_timeout=bad",
+		"socks5://:1080?close-up-timeout=bad",
+		"socks5://:1080?close-down-timeout=bad",
+		"socks5://:1080?first-write-wait=bad",
+		"socks5://:1080?keepalive-idle=bad",
+		"socks5://:1080?keepalive-time=bad",
+		"socks5://:1080?keepalive-cnt=abc",
+		"socks5://:1080?user-timeout=bad",
 	}
 	for _, raw := range invalidURLs {
 		n, err := ParseNode(raw)
@@ -426,7 +426,7 @@ func TestNewServiceInvalidQueryParams(t *testing.T) {
 		}
 	}
 
-	validRaw := "socks5://:1080?retries=2&timeout=8s&idle=2m&close_up_timeout=3s&close_down_timeout=30s&first_write_wait=100ms&keepalive_idle=20s&keepalive_time=10s&keepalive_cnt=4&user_timeout=60s"
+	validRaw := "socks5://:1080?retries=2&timeout=8s&idle=2m&close-up-timeout=3s&close-down-timeout=30s&first-write-wait=100ms&keepalive-idle=20s&keepalive-time=10s&keepalive-cnt=4&user-timeout=60s"
 	n, err := ParseNode(validRaw)
 	if err != nil {
 		t.Fatalf("ParseNode(valid) unexpected error: %v", err)

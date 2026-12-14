@@ -60,17 +60,17 @@ func main() {
 	flag.IntVar(&base.Retries, "retries", base.Retries, "dial retry count on failure (0 = no retry)")
 	flag.DurationVar(&base.Timeout, "timeout", base.Timeout, "total connection setup timeout, including inbound handshake and dial/chain retries (<=0 falls back to 5s)")
 	flag.DurationVar(&base.Idle, "idle", base.Idle, "close both sides when there is no read/write in either direction for this long (0 = disable)")
-	flag.DurationVar(&base.CloseUpTimeout, "close_up_timeout", base.CloseUpTimeout, "idle timeout waiting client to target close after target to client finished first (<=0 = force close)")
-	flag.DurationVar(&base.CloseDownTimeout, "close_down_timeout", base.CloseDownTimeout, "idle timeout waiting target to client close after client to target finished first (<=0 = force close)")
+	flag.DurationVar(&base.CloseUpTimeout, "close-up-timeout", base.CloseUpTimeout, "idle timeout waiting client to target close after target to client finished first (<=0 = force close)")
+	flag.DurationVar(&base.CloseDownTimeout, "close-down-timeout", base.CloseDownTimeout, "idle timeout waiting target to client close after client to target finished first (<=0 = force close)")
 	flag.BoolVar(&base.ErrorClose, "error-close", base.ErrorClose, "force close both sides immediately on any stream error without waiting")
-	flag.DurationVar(&base.FirstWriteWait, "first_write_wait", base.FirstWriteWait, "max time to wait for client first packet to coalesce with SS header (0 = disable wait)")
-	flag.Var(&base.NoWaitPorts, "nowait_ports", "target TCP ports that skip SS first-packet wait, comma-separated or repeatable (e.g. 22,25,3306 or 2200-2210) (default "+defaultNoWaitPorts.String()+", pass \"\" to clear)")
-	flag.DurationVar(&base.Sock.KeepAliveIdle, "keepalive_idle", base.Sock.KeepAliveIdle, "TCP keepalive idle time before sending probes (<=0 = Go default and disable user_timeout, min 15s)")
-	flag.DurationVar(&base.Sock.KeepAliveTime, "keepalive_time", base.Sock.KeepAliveTime, "TCP keepalive interval between probes (<=0 falls back to 30s, min 1s)")
-	flag.IntVar(&base.Sock.KeepAliveCnt, "keepalive_cnt", base.Sock.KeepAliveCnt, "TCP keepalive max probe count (<=0 falls back to 6)")
-	flag.BoolVar(&base.Sock.NoDelay, "tcp_nodelay", base.Sock.NoDelay, "set TCP_NODELAY (disable Nagle) on accepted and dialed connections")
-	flag.DurationVar(&base.Sock.UserTimeout, "user_timeout", base.Sock.UserTimeout, "Linux TCP_USER_TIMEOUT for accepted and dialed connections (0 = auto keepalive_idle+keepalive_time*keepalive_cnt, <0 = kernel default)")
-	flag.BoolVar(&base.Splice, "splice", base.Splice, "use Linux splice(2) zero-copy for non-SS TCP-to-TCP forwarding (disables -idle on spliced connections; relies on keepalive/user_timeout/close_up_timeout/close_down_timeout)")
+	flag.DurationVar(&base.FirstWriteWait, "first-write-wait", base.FirstWriteWait, "max time to wait for client first packet to coalesce with SS header (0 = disable wait)")
+	flag.Var(&base.NoWaitPorts, "nowait-ports", "target TCP ports that skip SS first-packet wait, comma-separated or repeatable (e.g. 22,25,3306 or 2200-2210) (default "+defaultNoWaitPorts.String()+", pass \"\" to clear)")
+	flag.DurationVar(&base.Sock.KeepAliveIdle, "keepalive-idle", base.Sock.KeepAliveIdle, "TCP keepalive idle time before sending probes (<=0 = Go default and disable user-timeout, min 15s)")
+	flag.DurationVar(&base.Sock.KeepAliveTime, "keepalive-time", base.Sock.KeepAliveTime, "TCP keepalive interval between probes (<=0 falls back to 30s, min 1s)")
+	flag.IntVar(&base.Sock.KeepAliveCnt, "keepalive-cnt", base.Sock.KeepAliveCnt, "TCP keepalive max probe count (<=0 falls back to 6)")
+	flag.BoolVar(&base.Sock.NoDelay, "tcp-nodelay", base.Sock.NoDelay, "set TCP_NODELAY (disable Nagle) on accepted and dialed connections")
+	flag.DurationVar(&base.Sock.UserTimeout, "user-timeout", base.Sock.UserTimeout, "Linux TCP_USER_TIMEOUT for accepted and dialed connections (0 = auto keepalive-idle+keepalive-time*keepalive-cnt, <0 = kernel default)")
+	flag.BoolVar(&base.Splice, "splice", base.Splice, "use Linux splice(2) zero-copy for non-SS TCP-to-TCP forwarding (disables -idle on spliced connections; relies on keepalive/user-timeout/close-up-timeout/close-down-timeout)")
 	flag.StringVar(&base.Bind.Interface, "interface", "", "egress network interface for outgoing connections (e.g. eth0)")
 	flag.StringVar(&base.Bind.LAddr, "laddr", "", "local IP used as source address for outgoing connections, single IP or dual-stack comma-separated (e.g. 1.2.3.4 or 1.2.3.4,2001:db8::1)")
 	flag.Var(&base.Bind.Mark, "mark", "Linux SO_MARK (iptables fwmark) for outgoing connections, e.g. 255 or 0xff (0 = disable)")
@@ -102,7 +102,7 @@ func main() {
 	flag.Visit(func(f *flag.Flag) {
 		flagSet[f.Name] = true
 	})
-	if !flagSet["nowait_ports"] {
+	if !flagSet["nowait-ports"] {
 		base.NoWaitPorts = defaultNoWaitPorts
 	}
 	//log.SetFlags(log.LstdFlags)
@@ -154,7 +154,7 @@ func main() {
 	if err := base.Backend.validate(); err != nil {
 		log.Fatalf("invalid backend config: %v", err)
 	}
-	debugf("defaults: retries=%d timeout=%s idle=%s close_up=%s close_down=%s error_close=%v splice=%v(supported=%v) user_timeout=%s mark=%s blacklist=%q lb=%s connect_timeout=%s check=%s/%s(fall=%d,rise=%d,rst=%v) ipv6_rand=%d dns=%q(timeout=%s,ttl=%s) replay_cap=%d",
+	debugf("defaults: retries=%d timeout=%s idle=%s close-up=%s close-down=%s error-close=%v splice=%v(supported=%v) user-timeout=%s mark=%s blacklist=%q lb=%s connect-timeout=%s check=%s/%s(fall=%d,rise=%d,rst=%v) ipv6-rand=%d dns=%q(timeout=%s,ttl=%s) replay-cap=%d",
 		base.Retries, base.Timeout, base.Idle, base.CloseUpTimeout, base.CloseDownTimeout, base.ErrorClose, base.Splice, spliceSupported, base.Sock.effectiveUserTimeout(), base.Bind.Mark.String(), base.Blacklist,
 		base.Backend.LB, base.Backend.ConnectTimeout, base.Backend.CheckInterval, base.Backend.CheckTimeout, base.Backend.CheckFall, base.Backend.CheckRise, base.Backend.CheckRST, base.Backend.IPv6Rand, base.Backend.DNS, base.Backend.DNSTimeout, base.Backend.DNSTTL, replayCap)
 

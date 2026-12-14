@@ -37,18 +37,17 @@ type RouteConfig struct {
 	Timeout *Duration `json:"timeout"`
 	// 转发超时与 SS 首包合包参数;0 表示禁用
 	Idle             *Duration `json:"idle"`
-	CloseUpTimeout   *Duration `json:"close_up_timeout"`
-	CloseDownTimeout *Duration `json:"close_down_timeout"`
-	ErrorClose       *bool     `json:"error_close"`
-	ErrorCloseHyphen *bool     `json:"error-close"`
-	FirstWriteWait   *Duration `json:"first_write_wait"`
-	NoWaitPorts    *PortSet  `json:"nowait_ports"`
+	CloseUpTimeout   *Duration `json:"close-up-timeout"`
+	CloseDownTimeout *Duration `json:"close-down-timeout"`
+	ErrorClose       *bool     `json:"error-close"`
+	FirstWriteWait   *Duration `json:"first-write-wait"`
+	NoWaitPorts      *PortSet  `json:"nowait-ports"`
 	// TCP 套接字参数
-	KeepAliveIdle *Duration `json:"keepalive_idle"`
-	KeepAliveTime *Duration `json:"keepalive_time"`
-	KeepAliveCnt  *int      `json:"keepalive_cnt"`
-	TCPNoDelay    *bool     `json:"tcp_nodelay"`
-	UserTimeout   *Duration `json:"user_timeout"`
+	KeepAliveIdle *Duration `json:"keepalive-idle"`
+	KeepAliveTime *Duration `json:"keepalive-time"`
+	KeepAliveCnt  *int      `json:"keepalive-cnt"`
+	TCPNoDelay    *bool     `json:"tcp-nodelay"`
+	UserTimeout   *Duration `json:"user-timeout"`
 	// 非 SS 纯 TCP 转发在 Linux 上使用 splice(2) 零拷贝
 	Splice *bool `json:"splice"`
 	// 出口:网卡名 / 本机源 IP / Linux SO_MARK
@@ -58,26 +57,17 @@ type RouteConfig struct {
 	// 目标 IP/网段黑名单配置文件路径
 	Blacklist *string `json:"blacklist"`
 	// 后端多节点负载均衡、后台 TCP 在线检测与域名解析缓存
-	LB                   *string   `json:"lb"`
-	ConnectTimeout       *Duration `json:"connect_timeout"`
-	ConnectTimeoutHyphen *Duration `json:"connect-timeout"`
-	CheckInterval        *Duration `json:"check_interval"`
-	CheckIntervalHyphen *Duration `json:"check-interval"`
-	CheckTimeout        *Duration `json:"check_timeout"`
-	CheckTimeoutHyphen  *Duration `json:"check-timeout"`
-	CheckFall           *int      `json:"check_fall"`
-	CheckFallHyphen     *int      `json:"check-fall"`
-	CheckRise           *int      `json:"check_rise"`
-	CheckRiseHyphen     *int      `json:"check-rise"`
-	CheckRST            *bool     `json:"check_rst"`
-	CheckRSTHyphen      *bool     `json:"check-rst"`
-	IPv6Rand            *int      `json:"ipv6_rand"`
-	IPv6RandHyphen      *int      `json:"ipv6-rand"`
-	DNS                 *string   `json:"dns"`
-	DNSTimeout          *Duration `json:"dns_timeout"`
-	DNSTimeoutHyphen    *Duration `json:"dns-timeout"`
-	DNSTTL              *Duration `json:"dns_ttl"`
-	DNSTTLHyphen        *Duration `json:"dns-ttl"`
+	LB             *string   `json:"lb"`
+	ConnectTimeout *Duration `json:"connect-timeout"`
+	CheckInterval  *Duration `json:"check-interval"`
+	CheckTimeout   *Duration `json:"check-timeout"`
+	CheckFall      *int      `json:"check-fall"`
+	CheckRise      *int      `json:"check-rise"`
+	CheckRST       *bool     `json:"check-rst"`
+	IPv6Rand       *int      `json:"ipv6-rand"`
+	DNS            *string   `json:"dns"`
+	DNSTimeout     *Duration `json:"dns-timeout"`
+	DNSTTL         *Duration `json:"dns-ttl"`
 }
 
 // apply 将 r 中显式设置的字段覆写到 d;skip 非 nil 时跳过对应键(用于避免顶层默认覆盖命令行显式参数)。
@@ -91,38 +81,34 @@ func (r *RouteConfig) apply(d RouteDefaults, skip map[string]bool) RouteDefaults
 	if r.Idle != nil && !skip["idle"] {
 		d.Idle = time.Duration(*r.Idle)
 	}
-	if r.CloseUpTimeout != nil && !skip["close_up_timeout"] {
+	if r.CloseUpTimeout != nil && !skip["close-up-timeout"] {
 		d.CloseUpTimeout = time.Duration(*r.CloseUpTimeout)
 	}
-	if r.CloseDownTimeout != nil && !skip["close_down_timeout"] {
+	if r.CloseDownTimeout != nil && !skip["close-down-timeout"] {
 		d.CloseDownTimeout = time.Duration(*r.CloseDownTimeout)
 	}
-	if !skip["error-close"] {
-		if r.ErrorClose != nil {
-			d.ErrorClose = *r.ErrorClose
-		} else if r.ErrorCloseHyphen != nil {
-			d.ErrorClose = *r.ErrorCloseHyphen
-		}
+	if r.ErrorClose != nil && !skip["error-close"] {
+		d.ErrorClose = *r.ErrorClose
 	}
-	if r.FirstWriteWait != nil && !skip["first_write_wait"] {
+	if r.FirstWriteWait != nil && !skip["first-write-wait"] {
 		d.FirstWriteWait = time.Duration(*r.FirstWriteWait)
 	}
-	if r.NoWaitPorts != nil && !skip["nowait_ports"] {
+	if r.NoWaitPorts != nil && !skip["nowait-ports"] {
 		d.NoWaitPorts = *r.NoWaitPorts
 	}
-	if r.KeepAliveIdle != nil && !skip["keepalive_idle"] {
+	if r.KeepAliveIdle != nil && !skip["keepalive-idle"] {
 		d.Sock.KeepAliveIdle = time.Duration(*r.KeepAliveIdle)
 	}
-	if r.KeepAliveTime != nil && !skip["keepalive_time"] {
+	if r.KeepAliveTime != nil && !skip["keepalive-time"] {
 		d.Sock.KeepAliveTime = time.Duration(*r.KeepAliveTime)
 	}
-	if r.KeepAliveCnt != nil && !skip["keepalive_cnt"] {
+	if r.KeepAliveCnt != nil && !skip["keepalive-cnt"] {
 		d.Sock.KeepAliveCnt = *r.KeepAliveCnt
 	}
-	if r.TCPNoDelay != nil && !skip["tcp_nodelay"] {
+	if r.TCPNoDelay != nil && !skip["tcp-nodelay"] {
 		d.Sock.NoDelay = *r.TCPNoDelay
 	}
-	if r.UserTimeout != nil && !skip["user_timeout"] {
+	if r.UserTimeout != nil && !skip["user-timeout"] {
 		d.Sock.UserTimeout = time.Duration(*r.UserTimeout)
 	}
 	if r.Splice != nil && !skip["splice"] {
@@ -143,71 +129,35 @@ func (r *RouteConfig) apply(d RouteDefaults, skip map[string]bool) RouteDefaults
 	if r.LB != nil && !skip["lb"] {
 		d.Backend.LB = *r.LB
 	}
-	if !skip["connect-timeout"] {
-		if r.ConnectTimeout != nil {
-			d.Backend.ConnectTimeout = time.Duration(*r.ConnectTimeout)
-		} else if r.ConnectTimeoutHyphen != nil {
-			d.Backend.ConnectTimeout = time.Duration(*r.ConnectTimeoutHyphen)
-		}
+	if r.ConnectTimeout != nil && !skip["connect-timeout"] {
+		d.Backend.ConnectTimeout = time.Duration(*r.ConnectTimeout)
 	}
-	if !skip["check-interval"] {
-		if r.CheckInterval != nil {
-			d.Backend.CheckInterval = time.Duration(*r.CheckInterval)
-		} else if r.CheckIntervalHyphen != nil {
-			d.Backend.CheckInterval = time.Duration(*r.CheckIntervalHyphen)
-		}
+	if r.CheckInterval != nil && !skip["check-interval"] {
+		d.Backend.CheckInterval = time.Duration(*r.CheckInterval)
 	}
-	if !skip["check-timeout"] {
-		if r.CheckTimeout != nil {
-			d.Backend.CheckTimeout = time.Duration(*r.CheckTimeout)
-		} else if r.CheckTimeoutHyphen != nil {
-			d.Backend.CheckTimeout = time.Duration(*r.CheckTimeoutHyphen)
-		}
+	if r.CheckTimeout != nil && !skip["check-timeout"] {
+		d.Backend.CheckTimeout = time.Duration(*r.CheckTimeout)
 	}
-	if !skip["check-fall"] {
-		if r.CheckFall != nil {
-			d.Backend.CheckFall = *r.CheckFall
-		} else if r.CheckFallHyphen != nil {
-			d.Backend.CheckFall = *r.CheckFallHyphen
-		}
+	if r.CheckFall != nil && !skip["check-fall"] {
+		d.Backend.CheckFall = *r.CheckFall
 	}
-	if !skip["check-rise"] {
-		if r.CheckRise != nil {
-			d.Backend.CheckRise = *r.CheckRise
-		} else if r.CheckRiseHyphen != nil {
-			d.Backend.CheckRise = *r.CheckRiseHyphen
-		}
+	if r.CheckRise != nil && !skip["check-rise"] {
+		d.Backend.CheckRise = *r.CheckRise
 	}
-	if !skip["check-rst"] {
-		if r.CheckRST != nil {
-			d.Backend.CheckRST = *r.CheckRST
-		} else if r.CheckRSTHyphen != nil {
-			d.Backend.CheckRST = *r.CheckRSTHyphen
-		}
+	if r.CheckRST != nil && !skip["check-rst"] {
+		d.Backend.CheckRST = *r.CheckRST
 	}
-	if !skip["ipv6-rand"] {
-		if r.IPv6Rand != nil {
-			d.Backend.IPv6Rand = *r.IPv6Rand
-		} else if r.IPv6RandHyphen != nil {
-			d.Backend.IPv6Rand = *r.IPv6RandHyphen
-		}
+	if r.IPv6Rand != nil && !skip["ipv6-rand"] {
+		d.Backend.IPv6Rand = *r.IPv6Rand
 	}
 	if r.DNS != nil && !skip["dns"] {
 		d.Backend.DNS = *r.DNS
 	}
-	if !skip["dns-timeout"] {
-		if r.DNSTimeout != nil {
-			d.Backend.DNSTimeout = time.Duration(*r.DNSTimeout)
-		} else if r.DNSTimeoutHyphen != nil {
-			d.Backend.DNSTimeout = time.Duration(*r.DNSTimeoutHyphen)
-		}
+	if r.DNSTimeout != nil && !skip["dns-timeout"] {
+		d.Backend.DNSTimeout = time.Duration(*r.DNSTimeout)
 	}
-	if !skip["dns-ttl"] {
-		if r.DNSTTL != nil {
-			d.Backend.DNSTTL = time.Duration(*r.DNSTTL)
-		} else if r.DNSTTLHyphen != nil {
-			d.Backend.DNSTTL = time.Duration(*r.DNSTTLHyphen)
-		}
+	if r.DNSTTL != nil && !skip["dns-ttl"] {
+		d.Backend.DNSTTL = time.Duration(*r.DNSTTL)
 	}
 	return d
 }
@@ -298,12 +248,12 @@ func (m *SockMark) UnmarshalJSON(b []byte) error {
 
 // Config 与 gost v2 的 JSON 配置兼容:
 //   - 顶层存在 ServeNodes/ChainNodes 时视为一条普通 route(其参数不向下继承给 Routes);
-//   - 顶层无节点时,除 debug/replay_cap 外的所有顶层路由参数均作为默认配置向下继承给 Routes;
-//   - debug 与 replay_cap 始终全局生效。
+//   - 顶层无节点时,除 debug/replay-cap 外的所有顶层路由参数均作为默认配置向下继承给 Routes;
+//   - debug 与 replay-cap 始终全局生效。
 type Config struct {
 	RouteConfig
 	Debug     bool `json:"debug"`
-	ReplayCap *int `json:"replay_cap"`
+	ReplayCap *int `json:"replay-cap"`
 	Routes    []RouteConfig
 }
 

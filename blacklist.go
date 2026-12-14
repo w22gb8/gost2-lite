@@ -120,26 +120,32 @@ func subtractRanges(deny, allow []ipRange) []ipRange {
 	return out
 }
 
+// parseStdIP 仅接受标准纯 IPv4 或 IPv6(不带 []、端口、zone 或 ::ffff: 映射)。
+func parseStdIP(s string) (netip.Addr, error) {
+	ip, err := netip.ParseAddr(s)
+	if err != nil || ip.Zone() != "" || ip.Is4In6() {
+		return netip.Addr{}, fmt.Errorf("invalid IP %q", s)
+	}
+	return ip, nil
+}
+
+// parseStdCIDR 仅接受标准 IPv4/IPv6 CIDR(不带 [] 或 ::ffff: 映射)。
+func parseStdCIDR(s string) (netip.Prefix, error) {
+	p, err := netip.ParsePrefix(s)
+	if err != nil || p.Addr().Is4In6() {
+		return netip.Prefix{}, fmt.Errorf("invalid CIDR %q", s)
+	}
+	return p.Masked(), nil
+}
+
 func parseBlacklistToken(tok string) (netip.Prefix, error) {
 	if strings.ContainsRune(tok, '/') {
-		p, err := netip.ParsePrefix(tok)
-		if err != nil {
-			return netip.Prefix{}, err
-		}
-		p = p.Masked()
-		if p.Addr().Is4In6() {
-			p = netip.PrefixFrom(p.Addr().Unmap(), p.Bits()-96).Masked()
-		}
-		return p, nil
+		return parseStdCIDR(tok)
 	}
-	if strings.HasPrefix(tok, "[") && strings.HasSuffix(tok, "]") {
-		tok = tok[1 : len(tok)-1]
-	}
-	ip, err := netip.ParseAddr(tok)
+	ip, err := parseStdIP(tok)
 	if err != nil {
 		return netip.Prefix{}, err
 	}
-	ip = ip.WithZone("").Unmap()
 	return netip.PrefixFrom(ip, ip.BitLen()), nil
 }
 

@@ -59,17 +59,17 @@ func NewService(n *Node, base *Chain, opts RelayOpts, sock SockOpts) (*Service, 
 	} else if ok {
 		opts.IdleTimeout = d
 	}
-	if d, ok, err := n.paramDuration("close_up_timeout"); err != nil {
+	if d, ok, err := n.paramDuration("close-up-timeout"); err != nil {
 		return nil, fmt.Errorf("%q: %w", n.Raw, err)
 	} else if ok {
 		opts.CloseUpTimeout = d
 	}
-	if d, ok, err := n.paramDuration("close_down_timeout"); err != nil {
+	if d, ok, err := n.paramDuration("close-down-timeout"); err != nil {
 		return nil, fmt.Errorf("%q: %w", n.Raw, err)
 	} else if ok {
 		opts.CloseDownTimeout = d
 	}
-	if b, ok, err := n.paramBool("error_close", "error-close"); err != nil {
+	if b, ok, err := n.paramBool("error-close"); err != nil {
 		return nil, fmt.Errorf("%q: %w", n.Raw, err)
 	} else if ok {
 		opts.ErrorClose = b
@@ -79,41 +79,41 @@ func NewService(n *Node, base *Chain, opts RelayOpts, sock SockOpts) (*Service, 
 	} else if ok {
 		opts.Splice = b
 	}
-	if d, ok, err := n.paramDuration("first_write_wait"); err != nil {
+	if d, ok, err := n.paramDuration("first-write-wait"); err != nil {
 		return nil, fmt.Errorf("%q: %w", n.Raw, err)
 	} else if ok {
 		opts.FirstWriteWait = d
 	}
-	if n.Params.Has("nowait_ports") {
+	if n.Params.Has("nowait-ports") {
 		var ps PortSet
-		for _, v := range n.Params["nowait_ports"] {
+		for _, v := range n.Params["nowait-ports"] {
 			if err := ps.Set(v); err != nil {
-				return nil, fmt.Errorf("%q: nowait_ports: %w", n.Raw, err)
+				return nil, fmt.Errorf("%q: nowait-ports: %w", n.Raw, err)
 			}
 		}
 		opts.NoWaitPorts = ps
 	}
-	if d, ok, err := n.paramDuration("keepalive_idle"); err != nil {
+	if d, ok, err := n.paramDuration("keepalive-idle"); err != nil {
 		return nil, fmt.Errorf("%q: %w", n.Raw, err)
 	} else if ok {
 		sock.KeepAliveIdle = d
 	}
-	if d, ok, err := n.paramDuration("keepalive_time"); err != nil {
+	if d, ok, err := n.paramDuration("keepalive-time"); err != nil {
 		return nil, fmt.Errorf("%q: %w", n.Raw, err)
 	} else if ok {
 		sock.KeepAliveTime = d
 	}
-	if cnt, ok, err := n.paramInt("keepalive_cnt"); err != nil {
+	if cnt, ok, err := n.paramInt("keepalive-cnt"); err != nil {
 		return nil, fmt.Errorf("%q: %w", n.Raw, err)
 	} else if ok {
 		sock.KeepAliveCnt = cnt
 	}
-	if b, ok, err := n.paramBool("tcp_nodelay"); err != nil {
+	if b, ok, err := n.paramBool("tcp-nodelay"); err != nil {
 		return nil, fmt.Errorf("%q: %w", n.Raw, err)
 	} else if ok {
 		sock.NoDelay = b
 	}
-	if d, ok, err := n.paramDuration("user_timeout"); err != nil {
+	if d, ok, err := n.paramDuration("user-timeout"); err != nil {
 		return nil, fmt.Errorf("%q: %w", n.Raw, err)
 	} else if ok {
 		sock.UserTimeout = d
@@ -546,7 +546,7 @@ func newSSHandler(n *Node, chain *Chain, opts RelayOpts) (*ssHandler, error) {
 		return nil, err
 	}
 	if n.Pad.Enabled {
-		debugf("ss2022 ext_pad (listen %s, %s): chunks=%d pad=%d..%d",
+		debugf("ss2022 ext-pad (listen %s, %s): chunks=%d pad=%d..%d",
 			n.Addr, n.Method, n.Pad.PadChunks, n.Pad.MinPad, n.Pad.MaxPad)
 	}
 	srv := core.NewTCPServer(cfg)

@@ -100,21 +100,17 @@ func TestParseLAddrsAndConfigureDialer(t *testing.T) {
 	if err != nil || !v4.IsValid() || v6.IsValid() || v4.String() != "127.0.0.1" {
 		t.Fatalf("single v4 = (%v, %v, %v)", v4, v6, err)
 	}
-	v4, v6, err = parseLAddrs("[2001:db8::1]")
+	v4, v6, err = parseLAddrs("2001:db8::1")
 	if err != nil || v4.IsValid() || !v6.IsValid() || v6.String() != "2001:db8::1" {
-		t.Fatalf("single v6 bracketed = (%v, %v, %v)", v4, v6, err)
-	}
-	v4, v6, err = parseLAddrs("::ffff:192.0.2.1")
-	if err != nil || !v4.IsValid() || v6.IsValid() || v4.String() != "192.0.2.1" {
-		t.Fatalf("4in6 laddr = (%v, %v, %v)", v4, v6, err)
+		t.Fatalf("single v6 = (%v, %v, %v)", v4, v6, err)
 	}
 	v4, v6, err = parseLAddrs("2001:db8::1, 192.0.2.1")
 	if err != nil || !v4.IsValid() || !v6.IsValid() || v4.String() != "192.0.2.1" || v6.String() != "2001:db8::1" {
 		t.Fatalf("dual stack = (%v, %v, %v)", v4, v6, err)
 	}
 
-	// 2. 非法 laddr 拦截(含带端口与不支持的 IPv6 zone)
-	for _, bad := range []string{",", "not-an-ip", "fe80::1%eth0", "1.2.3.4:0", "1.2.3.4:12345", "[2001:db8::1]:0", "[2001:db8::1]:12345", "1.2.3.4,5.6.7.8", "::1,::2"} {
+	// 2. 非法 laddr 拦截(仅接受标准 IPv4/IPv6, 拒绝方括号、端口、4in6 映射、zone、链路本地与组播)
+	for _, bad := range []string{",", "not-an-ip", "[2001:db8::1]", "::ffff:192.0.2.1", "fe80::1", "fe80::1%eth0", "ff02::1", "224.0.0.1", "1.2.3.4:0", "1.2.3.4:12345", "[2001:db8::1]:0", "[2001:db8::1]:12345", "1.2.3.4,5.6.7.8", "::1,::2"} {
 		if _, _, err := parseLAddrs(bad); err == nil {
 			t.Errorf("parseLAddrs(%q) expected error, got nil", bad)
 		}

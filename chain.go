@@ -139,7 +139,7 @@ func NewChain(nodes []string, retries int) (*Chain, error) {
 			return nil, fmt.Errorf("%q: %w", s, err)
 		}
 		if n.Scheme == "ss" && n.Pad.Enabled {
-			debugf("ss2022 ext_pad (forward %s, %s): chunks=%d pad=%d..%d",
+			debugf("ss2022 ext-pad (forward %s, %s): chunks=%d pad=%d..%d",
 				n.Addr, n.Method, n.Pad.PadChunks, n.Pad.MinPad, n.Pad.MaxPad)
 		}
 		c.Hops = append(c.Hops, n)

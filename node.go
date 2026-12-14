@@ -156,67 +156,49 @@ func parseDur(v string) (time.Duration, error) {
 }
 
 // paramDuration 读取查询参数中的时间长度:未出现返回 (0, false, nil),非法值返回错误。
-func (n *Node) paramDuration(keys ...string) (time.Duration, bool, error) {
-	for _, key := range keys {
-		if !n.Params.Has(key) {
-			continue
-		}
-		v := strings.TrimSpace(n.Params.Get(key))
-		d, err := parseDur(v)
-		if err != nil {
-			return 0, false, fmt.Errorf("invalid %s %q: %w", key, v, err)
-		}
-		return d, true, nil
+func (n *Node) paramDuration(key string) (time.Duration, bool, error) {
+	if !n.Params.Has(key) {
+		return 0, false, nil
 	}
-	return 0, false, nil
+	v := strings.TrimSpace(n.Params.Get(key))
+	d, err := parseDur(v)
+	if err != nil {
+		return 0, false, fmt.Errorf("invalid %s %q: %w", key, v, err)
+	}
+	return d, true, nil
 }
 
 // paramString 读取字符串查询参数:未出现返回 ("", false)。
-func (n *Node) paramString(keys ...string) (string, bool) {
-	for _, key := range keys {
-		if !n.Params.Has(key) {
-			continue
-		}
-		return strings.TrimSpace(n.Params.Get(key)), true
+func (n *Node) paramString(key string) (string, bool) {
+	if !n.Params.Has(key) {
+		return "", false
 	}
-	return "", false
+	return strings.TrimSpace(n.Params.Get(key)), true
 }
 
 // paramJoined 合并同名可重复查询参数(逗号连接):未出现返回 ("", false)。
-func (n *Node) paramJoined(keys ...string) (string, bool) {
-	var vals []string
-	found := false
-	for _, key := range keys {
-		if !n.Params.Has(key) {
-			continue
-		}
-		found = true
-		vals = append(vals, n.Params[key]...)
-	}
-	if !found {
+func (n *Node) paramJoined(key string) (string, bool) {
+	if !n.Params.Has(key) {
 		return "", false
 	}
-	return joinParamValues(vals), true
+	return joinParamValues(n.Params[key]), true
 }
 
 // paramBool 读取布尔查询参数:未出现返回 (false, false, nil);
 // 仅写 "?key"(空值)按 true 处理;否则用 strconv.ParseBool 解析。
-func (n *Node) paramBool(keys ...string) (val, ok bool, err error) {
-	for _, k := range keys {
-		if !n.Params.Has(k) {
-			continue
-		}
-		v := strings.TrimSpace(n.Params.Get(k))
-		if v == "" {
-			return true, true, nil
-		}
-		b, err := strconv.ParseBool(v)
-		if err != nil {
-			return false, false, fmt.Errorf("invalid %s %q: %w", k, v, err)
-		}
-		return b, true, nil
+func (n *Node) paramBool(key string) (val, ok bool, err error) {
+	if !n.Params.Has(key) {
+		return false, false, nil
 	}
-	return false, false, nil
+	v := strings.TrimSpace(n.Params.Get(key))
+	if v == "" {
+		return true, true, nil
+	}
+	b, err := strconv.ParseBool(v)
+	if err != nil {
+		return false, false, fmt.Errorf("invalid %s %q: %w", key, v, err)
+	}
+	return b, true, nil
 }
 
 const (
@@ -233,35 +215,32 @@ type ssPadConfig struct {
 }
 
 // paramInt 读取整数查询参数:未出现返回 (0, false, nil)。
-func (n *Node) paramInt(keys ...string) (int, bool, error) {
-	for _, key := range keys {
-		if !n.Params.Has(key) {
-			continue
-		}
-		v := strings.TrimSpace(n.Params.Get(key))
-		i, err := strconv.Atoi(v)
-		if err != nil {
-			return 0, false, fmt.Errorf("invalid %s %q: %w", key, v, err)
-		}
-		return i, true, nil
+func (n *Node) paramInt(key string) (int, bool, error) {
+	if !n.Params.Has(key) {
+		return 0, false, nil
 	}
-	return 0, false, nil
+	v := strings.TrimSpace(n.Params.Get(key))
+	i, err := strconv.Atoi(v)
+	if err != nil {
+		return 0, false, fmt.Errorf("invalid %s %q: %w", key, v, err)
+	}
+	return i, true, nil
 }
 
 func parseSSPadConfig(n *Node) (ssPadConfig, error) {
-	extPad, hasExtPad, err := n.paramBool("ext_pad")
+	extPad, hasExtPad, err := n.paramBool("ext-pad")
 	if err != nil {
 		return ssPadConfig{}, err
 	}
-	padChunks, hasPadChunks, err := n.paramInt("pad_chunks")
+	padChunks, hasPadChunks, err := n.paramInt("pad-chunks")
 	if err != nil {
 		return ssPadConfig{}, err
 	}
-	minPad, hasMinPad, err := n.paramInt("min_pad")
+	minPad, hasMinPad, err := n.paramInt("min-pad")
 	if err != nil {
 		return ssPadConfig{}, err
 	}
-	maxPad, hasMaxPad, err := n.paramInt("max_pad")
+	maxPad, hasMaxPad, err := n.paramInt("max-pad")
 	if err != nil {
 		return ssPadConfig{}, err
 	}
@@ -274,17 +253,17 @@ func parseSSPadConfig(n *Node) (ssPadConfig, error) {
 	}
 	if hasExtPad && !extPad {
 		if padChunks > 0 || hasMinPad || hasMaxPad {
-			return ssPadConfig{}, fmt.Errorf("ss: ext_pad=false conflicts with padding parameters")
+			return ssPadConfig{}, fmt.Errorf("ss: ext-pad=false conflicts with padding parameters")
 		}
 		return ssPadConfig{}, nil
 	}
-	// 开启 ext_pad 且未显式指定 pad_chunks 时,默认填充前 8 个数据帧;
-	// 若显式写 ext_pad=true&pad_chunks=0 则保持 0(仅兼容接收对端填充帧,本端不主动填充)。
+	// 开启 ext-pad 且未显式指定 pad-chunks 时,默认填充前 8 个数据帧;
+	// 若显式写 ext-pad=true&pad-chunks=0 则保持 0(仅兼容接收对端填充帧,本端不主动填充)。
 	if extPad && !hasPadChunks {
 		padChunks = defaultSSPadChunks
 	}
 	if padChunks == 0 && (hasMinPad || hasMaxPad) {
-		return ssPadConfig{}, fmt.Errorf("ss: min_pad/max_pad requires pad_chunks > 0")
+		return ssPadConfig{}, fmt.Errorf("ss: min-pad/max-pad requires pad-chunks > 0")
 	}
 
 	enabled := extPad || padChunks > 0
@@ -301,7 +280,7 @@ func parseSSPadConfig(n *Node) (ssPadConfig, error) {
 			maxPad = defaultSSMaxPad
 		}
 		if maxPad == 0 {
-			return ssPadConfig{}, fmt.Errorf("ss: max_pad must be > 0 when pad_chunks > 0")
+			return ssPadConfig{}, fmt.Errorf("ss: max-pad must be > 0 when pad-chunks > 0")
 		}
 		if !hasMinPad {
 			minPad = min(defaultSSMinPad, maxPad)
@@ -322,13 +301,13 @@ func applySSPad(ciph core.ShadowCipher, pad ssPadConfig) error {
 	}
 	p, ok := ciph.(ssPadSetter)
 	if !ok {
-		return fmt.Errorf("ext_pad/pad_chunks is only supported for SS-2022 ciphers")
+		return fmt.Errorf("ext-pad/pad-chunks is only supported for SS-2022 ciphers")
 	}
 	return p.SetPadConfig(pad.Enabled, pad.PadChunks, pad.MinPad, pad.MaxPad)
 }
 
 // hostPortRe 匹配 '@' 之后的 "host:port[-port2][,|...][/path][?query]" 部分(支持 [IPv6] 与 [IPv6/prefix],首 host 可为空)。
-var hostPortRe = regexp.MustCompile(`^(\[[0-9A-Fa-f:.%A-Za-z]+(/[0-9]{1,3})?\]|[^:/?#@\[\],|]*):[0-9]+(-[0-9]+)?([,|](\[[0-9A-Fa-f:.%A-Za-z]+(/[0-9]{1,3})?\]|[^:/?#@\[\],|]+):[0-9]+(-[0-9]+)?)*([/?#].*)?$`)
+var hostPortRe = regexp.MustCompile(`^(\[[0-9A-Fa-f:.]+(/[0-9]{1,3})?\]|[^:/?#@\[\],|]*):[0-9]+(-[0-9]+)?([,|](\[[0-9A-Fa-f:.]+(/[0-9]{1,3})?\]|[^:/?#@\[\],|]+):[0-9]+(-[0-9]+)?)*([/?#].*)?$`)
 
 func hasPortRangeSuffix(hostPart string) bool {
 	colon := strings.LastIndexByte(hostPart, ':')

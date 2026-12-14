@@ -907,9 +907,8 @@ func TestConfigErrorCloseJSONKeys(t *testing.T) {
 		json string
 		want bool
 	}{
-		{"underscore_true", `{"error_close": true, "ServeNodes": ["socks5://:1080"]}`, true},
 		{"hyphen_true", `{"error-close": true, "ServeNodes": ["socks5://:1080"]}`, true},
-		{"underscore_overrides_hyphen", `{"error_close": false, "error-close": true, "ServeNodes": ["socks5://:1080"]}`, false},
+		{"hyphen_false", `{"error-close": false, "ServeNodes": ["socks5://:1080"]}`, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			p := filepath.Join(t.TempDir(), "cfg.json")
