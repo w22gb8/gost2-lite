@@ -1192,17 +1192,25 @@ func (p *backendPool) invalidateResolved(node *backendNode, rt *resolvedTarget) 
 	node.resolveMu.Unlock()
 }
 
-// dialTarget 返回本次建连实际使用的 concrete target(ip:port 或非直连域名:port)与实际端口号:
+// useNativeDomainDial 判断直连域名是否应绕过本地按需解析、直接交由 Go 原生 net.Dialer 处理:
+// 仅在禁用后台探活(check-interval=0)、禁用 DNS 缓存(dns-ttl=0)且使用系统默认解析器时生效，
+// 保留 RFC 6555 Happy Eyeballs 300ms 并发竞速并免去 resolveMu 锁串行化。
+func (p *backendPool) useNativeDomainDial() bool {
+	return !p.bgCheck && p.opts.DNSTTL == 0 && len(p.resolvers) == 0 && p.customRes == nil
+}
+
+// dialTarget 返回本次建连实际使用的 concrete target(ip:port 或域名:port)与实际端口号:
 //   - IPv6 CIDR 网段: ipv6-rand=0 每次随机生成后缀, >0 从启动预生成的去重 IP 池中随机挑选;
 //   - 端口范围: 在 [portLo, portHi] 内随机选择一个端口;
-//   - 直连域名: 优先无锁读取后台探活验证通过的 IP(check-interval=0 时走带 TTL 的按需缓存解析);
+//   - 直连域名: 优先无锁读取后台探活验证通过的 IP(check-interval=0 且 dns-ttl>0 或自定义 DNS 时走按需解析;
+//     check-interval=0 且 dns-ttl=0 且系统默认 DNS 时保留原始域名交由 Go 原生 net.Dialer);
 //   - 非直连域名(Hops[1+] 或经 -F 链的 tcp://): 保留原始域名不做本地解析,仅展开随机端口。
 func (p *backendPool) dialTarget(ctx context.Context, node *backendNode) (string, uint16, error) {
 	if node.isIPv6CIDR {
 		addr, port := node.formatWithIP(node.pickIPv6())
 		return addr, port, nil
 	}
-	if node.isDomain && p.directProbe {
+	if node.isDomain && p.directProbe && !p.useNativeDomainDial() {
 		rt, _, err := p.resolveDomainOnDemand(ctx, node)
 		if err != nil {
 			return "", 0, err
@@ -1221,15 +1229,15 @@ func (p *backendPool) dialTarget(ctx context.Context, node *backendNode) (string
 }
 
 // dialCandidate 拨号单个候选节点:
-//   - 启用后台探活(check-interval>0)、纯 IP、IPv6 CIDR 或非直连节点: 直接展开单目标拨号;
-//   - 禁用后台探活(check-interval=0)且为直连域名: 保留解析出的全部 IP 依次回退,连通后提升为缓存首选 IP,
-//     若缓存内全部 IP 均失败则清空缓存并立即重解析一次尝试新 IP。
+//   - 启用后台探活(check-interval>0)、纯 IP、IPv6 CIDR、非直连节点或走 Go 原生域名拨号: 直接展开单目标拨号;
+//   - 禁用后台探活(check-interval=0)且启用了 DNS 缓存或自定义 DNS 的直连域名: 保留解析出的全部 IP 依次回退,
+//     连通后提升为缓存首选 IP,若缓存内全部 IP 均失败则清空缓存并立即重解析一次尝试新 IP。
 func (p *backendPool) dialCandidate(
 	ctx context.Context,
 	node *backendNode,
 	dialFn func(ctx context.Context, addr string, port uint16) (net.Conn, error),
 ) (net.Conn, string, uint16, error) {
-	if !node.isDomain || !p.directProbe || p.bgCheck {
+	if !node.isDomain || !p.directProbe || p.bgCheck || p.useNativeDomainDial() {
 		targetAddr, port, err := p.dialTarget(ctx, node)
 		if err != nil {
 			p.notifyDialFail(node)

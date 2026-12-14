@@ -619,6 +619,38 @@ func (h *tcpForwardHandler) Handle(conn net.Conn) {
 	ctx, cancel := context.WithDeadline(context.Background(), dl)
 	defer cancel()
 
+	// 经 -F 转发链时，外层只按策略选一次目标并把完整建连预算交给 Chain.Dial，
+	// 避免 connect-timeout 误截断上游 -F 链，以及 -F 故障时按目标数乘数级重复拨号。
+	if len(h.chain.Hops) > 0 {
+		var candBuf [8]*backendNode
+		candidates := h.pool.appendCandidates(candBuf[:0])
+		if len(candidates) == 0 {
+			conn.Close()
+			debugf("tcp %s -> %s: no target available", conn.RemoteAddr(), h.pool.addrsLabel())
+			return
+		}
+		chosen := candidates[0]
+		dialed, chosenPort, err := h.pool.dialTarget(ctx, chosen)
+		if err != nil {
+			conn.Close()
+			debugf("tcp %s -> %s: %v", conn.RemoteAddr(), chosen.rawAddr, err)
+			return
+		}
+		rc, err := h.chain.Dial(ctx, dialed)
+		if err != nil {
+			conn.Close()
+			debugf("tcp %s -> %s: %v", conn.RemoteAddr(), dialed, err)
+			return
+		}
+		if dialed != chosen.rawAddr {
+			debugf("tcp %s <-> %s (%s)", conn.RemoteAddr(), chosen.rawAddr, dialed)
+		} else {
+			debugf("tcp %s <-> %s", conn.RemoteAddr(), chosen.rawAddr)
+		}
+		relay(conn, rc, h.opts, dialed, chosenPort)
+		return
+	}
+
 	attempts := max(h.chain.Retries, 0) + 1
 	var (
 		rc         net.Conn
