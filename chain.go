@@ -123,10 +123,15 @@ func NewChain(nodes []string, retries int) (*Chain, error) {
 				return nil, fmt.Errorf("%q: %w", s, err)
 			}
 		}
-		for _, a := range n.Addrs {
-			if _, err := parseTargetSpec(a); err != nil {
+		for i, a := range n.Addrs {
+			ts, err := parseTargetSpec(a)
+			if err != nil {
 				return nil, fmt.Errorf("%q: forward (-F) node %w", s, err)
 			}
+			n.Addrs[i] = ts.raw
+		}
+		if len(n.Addrs) > 0 {
+			n.Addr = n.Addrs[0]
 		}
 		if n.Params.Has("mark") {
 			if _, err := parseMark(n.Params.Get("mark")); err != nil {
@@ -216,18 +221,31 @@ func (c *Chain) dial(ctx context.Context, addr string, forward bool) (net.Conn, 
 	return nil, nil, err
 }
 
-// dialAttempt 对单个静态转发目标执行单次建连尝试(豁免 blacklist),供多后端端口转发按轮次遍历全部候选。
-func (c *Chain) dialAttempt(ctx context.Context, dl time.Time, addr string) (net.Conn, error) {
-	conn, _, _, err := c.dialOnce(ctx, dl, addr, nil, false)
-	return conn, err
+// dialAttempt 对单个静态转发目标执行单次建连尝试(豁免 blacklist),供直连多后端端口转发按轮次遍历全部候选。
+func (c *Chain) dialAttempt(ctx context.Context, forceNet, addr string, res *net.Resolver) (net.Conn, error) {
+	pb := c.bindCache
+	if pb == nil {
+		var err error
+		if pb, err = c.bindOpts().resolve(); err != nil {
+			return nil, err
+		}
+	}
+	return c.dialRawTargetWithOpts(ctx, pb, forceNet, addr, res, nil, nil)
 }
 
 func (c *Chain) dialRawTarget(ctx context.Context, pb *parsedBind, target string, bl *IPBlacklist, allowedTried *atomic.Bool) (net.Conn, error) {
+	return c.dialRawTargetWithOpts(ctx, pb, "", target, nil, bl, allowedTried)
+}
+
+func (c *Chain) dialRawTargetWithOpts(ctx context.Context, pb *parsedBind, forceNet, target string, res *net.Resolver, bl *IPBlacklist, allowedTried *atomic.Bool) (net.Conn, error) {
+	if res == nil {
+		res = c.resolver
+	}
 	d := &net.Dialer{
 		KeepAliveConfig: c.Sock.keepAliveConfig(),
-		Resolver:        c.resolver,
+		Resolver:        res,
 	}
-	network, err := pb.configureDialer(d, target)
+	network, err := pb.configureDialerNetwork(d, forceNet, target)
 	if err != nil {
 		return nil, err
 	}
@@ -259,8 +277,8 @@ func (c *Chain) dialHopPool(ctx context.Context, pb *parsedBind, pool *backendPo
 		if i+1 < len(candidates) && pool.opts.ConnectTimeout > 0 {
 			candCtx, candCancel = context.WithTimeout(ctx, pool.opts.ConnectTimeout)
 		}
-		conn, targetAddr, _, err := pool.dialCandidate(candCtx, node, func(ipCtx context.Context, addr string, _ uint16) (net.Conn, error) {
-			return c.dialRawTarget(ipCtx, pb, addr, nil, nil)
+		conn, targetAddr, _, err := pool.dialCandidate(candCtx, node, func(ipCtx context.Context, forceNet, addr string, res *net.Resolver) (net.Conn, error) {
+			return c.dialRawTargetWithOpts(ipCtx, pb, forceNet, addr, res, nil, nil)
 		})
 		if candCancel != nil {
 			candCancel()
@@ -392,7 +410,7 @@ func (n *Node) connect(conn net.Conn, target string) (net.Conn, error) {
 
 var (
 	socksClientNoAuth   = [...]byte{5, 1, 0}
-	socksClientUserPass = [...]byte{5, 2, 0, 2}
+	socksClientUserPass = [...]byte{5, 1, 2}
 	errNotIP            = errors.New("not an IP literal")
 )
 
@@ -487,7 +505,7 @@ func appendSocksAddr(dst []byte, target string) ([]byte, error) {
 		return nil, fmt.Errorf("socks5: invalid target address %q", target)
 	}
 	port, err := strconv.ParseUint(portStr, 10, 16)
-	if err != nil {
+	if err != nil || port == 0 {
 		return nil, fmt.Errorf("socks5: invalid target port %q", target)
 	}
 	if ip, err := parseIPLiteral(host); err == nil && ip.Zone() == "" {

@@ -58,6 +58,7 @@ type RouteConfig struct {
 	Blacklist *string `json:"blacklist"`
 	// 后端多节点负载均衡、后台 TCP 在线检测与域名解析缓存
 	LB             *string   `json:"lb"`
+	CheckMode      *string   `json:"check-mode"`
 	ConnectTimeout *Duration `json:"connect-timeout"`
 	CheckInterval  *Duration `json:"check-interval"`
 	CheckTimeout   *Duration `json:"check-timeout"`
@@ -66,8 +67,10 @@ type RouteConfig struct {
 	CheckRST       *bool     `json:"check-rst"`
 	IPv6Rand       *int      `json:"ipv6-rand"`
 	DNS            *string   `json:"dns"`
+	DNSMode        *string   `json:"dns-mode"`
 	DNSTimeout     *Duration `json:"dns-timeout"`
 	DNSTTL         *Duration `json:"dns-ttl"`
+	IPPrefer       *string   `json:"ip-prefer"`
 }
 
 // apply 将 r 中显式设置的字段覆写到 d;skip 非 nil 时跳过对应键(用于避免顶层默认覆盖命令行显式参数)。
@@ -129,6 +132,9 @@ func (r *RouteConfig) apply(d RouteDefaults, skip map[string]bool) RouteDefaults
 	if r.LB != nil && !skip["lb"] {
 		d.Backend.LB = *r.LB
 	}
+	if r.CheckMode != nil && !skip["check-mode"] {
+		d.Backend.CheckMode = *r.CheckMode
+	}
 	if r.ConnectTimeout != nil && !skip["connect-timeout"] {
 		d.Backend.ConnectTimeout = time.Duration(*r.ConnectTimeout)
 	}
@@ -153,11 +159,17 @@ func (r *RouteConfig) apply(d RouteDefaults, skip map[string]bool) RouteDefaults
 	if r.DNS != nil && !skip["dns"] {
 		d.Backend.DNS = *r.DNS
 	}
+	if r.DNSMode != nil && !skip["dns-mode"] {
+		d.Backend.DNSMode = *r.DNSMode
+	}
 	if r.DNSTimeout != nil && !skip["dns-timeout"] {
 		d.Backend.DNSTimeout = time.Duration(*r.DNSTimeout)
 	}
 	if r.DNSTTL != nil && !skip["dns-ttl"] {
 		d.Backend.DNSTTL = time.Duration(*r.DNSTTL)
+	}
+	if r.IPPrefer != nil && !skip["ip-prefer"] {
+		d.Backend.IPPrefer = *r.IPPrefer
 	}
 	return d
 }

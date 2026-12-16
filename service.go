@@ -132,12 +132,29 @@ func NewService(n *Node, base *Chain, opts RelayOpts, sock SockOpts) (*Service, 
 		}
 		chain.Bind.Mark = m
 	}
-	if bo, err := chain.Backend.applyNodeParams(n); err != nil {
-		return nil, fmt.Errorf("%q: %w", n.Raw, err)
-	} else if err := bo.validate(); err != nil {
-		return nil, fmt.Errorf("%q: %w", n.Raw, err)
+	var tcpBackend BackendOpts
+	if n.Scheme == "tcp" {
+		bo, err := chain.Backend.applyNodeParams(n)
+		if err != nil {
+			return nil, fmt.Errorf("%q: %w", n.Raw, err)
+		}
+		if err := bo.validate(); err != nil {
+			return nil, fmt.Errorf("%q: %w", n.Raw, err)
+		}
+		tcpBackend = bo
+		// 存在 -F 跳点时，-L tcp:// 上的后端参数（如 ?lb=rr）仅作用于 tcp 目标池，
+		// 不覆写 chain.Backend，避免泄漏污染 -F 跳点并破坏共享池复用。
+		if len(chain.Hops) == 0 {
+			chain.Backend = bo
+		}
 	} else {
-		chain.Backend = bo
+		if bo, err := chain.Backend.applyNodeParams(n); err != nil {
+			return nil, fmt.Errorf("%q: %w", n.Raw, err)
+		} else if err := bo.validate(); err != nil {
+			return nil, fmt.Errorf("%q: %w", n.Raw, err)
+		} else {
+			chain.Backend = bo
+		}
 	}
 	if err := chain.prepareBind(); err != nil {
 		return nil, fmt.Errorf("%q: %w", n.Raw, err)
@@ -203,9 +220,9 @@ func NewService(n *Node, base *Chain, opts RelayOpts, sock SockOpts) (*Service, 
 			err  error
 		)
 		if directProbe {
-			pool, err = chain.poolReg.getOrCreate(remoteAddrs, chain.Backend, chain.bindCache, true, chain.resolver)
+			pool, err = chain.poolReg.getOrCreate(remoteAddrs, tcpBackend, chain.bindCache, true, chain.resolver)
 		} else {
-			pool, err = newBackendPool(remoteAddrs, chain.Backend, nil, false, nil)
+			pool, err = newBackendPool(remoteAddrs, tcpBackend, nil, false, nil)
 		}
 		if err != nil {
 			return nil, fmt.Errorf("%q: %w", n.Raw, err)
@@ -630,12 +647,7 @@ func (h *tcpForwardHandler) Handle(conn net.Conn) {
 			return
 		}
 		chosen := candidates[0]
-		dialed, chosenPort, err := h.pool.dialTarget(ctx, chosen)
-		if err != nil {
-			conn.Close()
-			debugf("tcp %s -> %s: %v", conn.RemoteAddr(), chosen.rawAddr, err)
-			return
-		}
+		dialed, chosenPort := h.pool.dialTarget(chosen)
 		rc, err := h.chain.Dial(ctx, dialed)
 		if err != nil {
 			conn.Close()
@@ -647,6 +659,7 @@ func (h *tcpForwardHandler) Handle(conn net.Conn) {
 		} else {
 			debugf("tcp %s <-> %s", conn.RemoteAddr(), chosen.rawAddr)
 		}
+		cancel()
 		relay(conn, rc, h.opts, dialed, chosenPort)
 		return
 	}
@@ -676,20 +689,12 @@ func (h *tcpForwardHandler) Handle(conn net.Conn) {
 				break
 			}
 			candCtx := ctx
-			candDL := dl
 			var candCancel context.CancelFunc
 			if i+1 < len(candidates) && h.pool.opts.ConnectTimeout > 0 {
 				candCtx, candCancel = context.WithTimeout(ctx, h.pool.opts.ConnectTimeout)
-				if t, ok := candCtx.Deadline(); ok {
-					candDL = t
-				}
 			}
-			c, targetAddr, port, err := h.pool.dialCandidate(candCtx, node, func(ipCtx context.Context, addr string, _ uint16) (net.Conn, error) {
-				subDL := candDL
-				if t, ok := ipCtx.Deadline(); ok {
-					subDL = t
-				}
-				return h.chain.dialAttempt(ipCtx, subDL, addr)
+			c, targetAddr, port, err := h.pool.dialCandidate(candCtx, node, func(ipCtx context.Context, forceNet, addr string, res *net.Resolver) (net.Conn, error) {
+				return h.chain.dialAttempt(ipCtx, forceNet, addr, res)
 			})
 			if candCancel != nil {
 				candCancel()
@@ -721,5 +726,6 @@ func (h *tcpForwardHandler) Handle(conn net.Conn) {
 	} else {
 		debugf("tcp %s <-> %s", conn.RemoteAddr(), chosen.rawAddr)
 	}
+	cancel()
 	relay(conn, rc, h.opts, dialed, chosenPort)
 }

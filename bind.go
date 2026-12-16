@@ -132,6 +132,23 @@ func (b BindOpts) resolve() (*parsedBind, error) {
 //   - 未配 laddr: 保持 "tcp"; 仅在配置了 interface/mark 时启用 Control;
 //   - 纯 IP 与域名在 Linux 上统一通过 Dialer.Control 按协议族执行 Bind, 未配置的族走系统默认出口
 //     (不想走默认族可用 blacklist 写 ::/0 或 0.0.0.0/0 拒绝); 非 Linux 单栈回退到 Dialer.LocalAddr。
+// configureDialerNetwork 在 configureDialer 基础上支持强制协议族("tcp4" / "tcp6", 用于 ip-prefer=v4only/v6only)。
+func (pb *parsedBind) configureDialerNetwork(d *net.Dialer, forceNet, target string) (string, error) {
+	switch forceNet {
+	case "tcp4":
+		if err := bindSocketOpts(d, pb, pb.v4.IsValid(), false); err != nil {
+			return "", err
+		}
+		return "tcp4", nil
+	case "tcp6":
+		if err := bindSocketOpts(d, pb, false, pb.v6.IsValid()); err != nil {
+			return "", err
+		}
+		return "tcp6", nil
+	}
+	return pb.configureDialer(d, target)
+}
+
 func (pb *parsedBind) configureDialer(d *net.Dialer, target string) (string, error) {
 	if !pb.v4.IsValid() && !pb.v6.IsValid() {
 		if err := bindSocketOpts(d, pb, false, false); err != nil {

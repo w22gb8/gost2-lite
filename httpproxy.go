@@ -201,7 +201,7 @@ func withPort(auth string, def uint16) (string, uint16, error) {
 		if err != nil || port == 0 {
 			return "", 0, errMalformed
 		}
-		return net.JoinHostPort(h, p), uint16(port), nil
+		return net.JoinHostPort(h, strconv.Itoa(int(port))), uint16(port), nil
 	}
 	h := strings.TrimSuffix(strings.TrimPrefix(auth, "["), "]")
 	if !isValidHost(h) || (strings.Contains(h, ":") && (!strings.HasPrefix(auth, "[") || !strings.HasSuffix(auth, "]"))) {

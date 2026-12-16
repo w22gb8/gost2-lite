@@ -61,6 +61,228 @@ func parseLBStrategy(s string) (LBStrategy, error) {
 	}
 }
 
+type checkMode uint8
+
+const (
+	checkModeTCP  checkMode = iota // 默认: TCP 三次握手探活
+	checkModeICMP                  // icmp: ICMP/ICMPv6 Echo Request 探活
+)
+
+func (m checkMode) String() string {
+	if m == checkModeICMP {
+		return "icmp"
+	}
+	return "tcp"
+}
+
+func parseCheckMode(s string) (checkMode, error) {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "", "tcp":
+		return checkModeTCP, nil
+	case "icmp":
+		return checkModeICMP, nil
+	default:
+		return checkModeTCP, fmt.Errorf("invalid check-mode %q (expected tcp or icmp)", s)
+	}
+}
+
+type dnsMode uint8
+
+const (
+	dnsModeMerge   dnsMode = iota // 默认: 并行查询所有自定义 DNS, 等待全部返回(或超时)后合并去重
+	dnsModeFastest                // fastest: 并行竞速, 采用首个返回有效 IP 的 DNS 结果
+)
+
+func (m dnsMode) String() string {
+	if m == dnsModeFastest {
+		return "fastest"
+	}
+	return "merge"
+}
+
+func parseDNSMode(s string) (dnsMode, error) {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "", "merge":
+		return dnsModeMerge, nil
+	case "fastest":
+		return dnsModeFastest, nil
+	default:
+		return dnsModeMerge, fmt.Errorf("invalid dns-mode %q (expected merge or fastest)", s)
+	}
+}
+
+type ipPreferMode uint8
+
+const (
+	ipPreferAuto   ipPreferMode = iota // 默认: 保持 DNS 返回顺序
+	ipPreferV4                         // 软优先 IPv4 (通的 IPv4 在前, 通的 IPv6 在后)
+	ipPreferV6                         // 软优先 IPv6 (通的 IPv6 在前, 通的 IPv4 在后)
+	ipPreferV4Only                     // 仅 IPv4 (解析与回落拨号均锁死 IPv4)
+	ipPreferV6Only                     // 仅 IPv6 (解析与回落拨号均锁死 IPv6)
+)
+
+func (m ipPreferMode) String() string {
+	switch m {
+	case ipPreferV4:
+		return "v4"
+	case ipPreferV6:
+		return "v6"
+	case ipPreferV4Only:
+		return "v4only"
+	case ipPreferV6Only:
+		return "v6only"
+	default:
+		return "auto"
+	}
+}
+
+func (m ipPreferMode) dialNetwork() string {
+	switch m {
+	case ipPreferV4Only:
+		return "tcp4"
+	case ipPreferV6Only:
+		return "tcp6"
+	default:
+		return ""
+	}
+}
+
+func (m ipPreferMode) lookupNetwork() string {
+	switch m {
+	case ipPreferV4Only:
+		return "ip4"
+	case ipPreferV6Only:
+		return "ip6"
+	default:
+		return "ip"
+	}
+}
+
+func parseIPPrefer(s string) (ipPreferMode, error) {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "", "auto":
+		return ipPreferAuto, nil
+	case "v4", "ipv4":
+		return ipPreferV4, nil
+	case "v6", "ipv6":
+		return ipPreferV6, nil
+	case "v4only", "ipv4only":
+		return ipPreferV4Only, nil
+	case "v6only", "ipv6only":
+		return ipPreferV6Only, nil
+	default:
+		return ipPreferAuto, fmt.Errorf("invalid ip-prefer %q (expected auto, v4, v6, v4only, or v6only)", s)
+	}
+}
+
+// selectProbeIPs 从 DNS 解析结果中挑选不超过 limit 个候选 IP 参与探活:
+//   - v4only / v6only: 仅保留对应协议族;
+//   - auto / v4 / v6: 不超过 limit 时全部保留; 超出时为备选协议族保留至多 limit/2 名额,
+//     避免单族记录过多把另一协议族完全挤出探活名额。
+func selectProbeIPs(ips []netip.Addr, prefer ipPreferMode, limit int) []netip.Addr {
+	if limit <= 0 || len(ips) == 0 {
+		return nil
+	}
+	if prefer == ipPreferV4Only || prefer == ipPreferV6Only {
+		out := make([]netip.Addr, 0, min(len(ips), limit))
+		for _, ip := range ips {
+			if (prefer == ipPreferV4Only && ip.Is4()) || (prefer == ipPreferV6Only && ip.Is6()) {
+				out = append(out, ip)
+				if len(out) >= limit {
+					break
+				}
+			}
+		}
+		return out
+	}
+	if len(ips) <= limit {
+		return ips
+	}
+	var v4s, v6s []netip.Addr
+	for _, ip := range ips {
+		if ip.Is4() {
+			v4s = append(v4s, ip)
+		} else {
+			v6s = append(v6s, ip)
+		}
+	}
+	var pri, sec []netip.Addr
+	switch prefer {
+	case ipPreferV4:
+		pri, sec = v4s, v6s
+	case ipPreferV6:
+		pri, sec = v6s, v4s
+	default:
+		if ips[0].Is4() {
+			pri, sec = v4s, v6s
+		} else {
+			pri, sec = v6s, v4s
+		}
+	}
+	secTake := min(len(sec), limit/2)
+	priTake := min(len(pri), limit-secTake)
+	if priTake+secTake < limit {
+		secTake = min(len(sec), limit-priTake)
+	}
+	out := make([]netip.Addr, 0, priTake+secTake)
+	out = append(out, pri[:priTake]...)
+	out = append(out, sec[:secTake]...)
+	return out
+}
+
+// orderResolvedIPs 将探活通过的 IP 按 ip-prefer 排序(优先协议族置前),
+// 并在最高优先级梯队内保持 prevPrimary 粘性,避免 DNS 轮询引起出口 IP 无故切换;
+// 当更优先协议族从故障恢复时,因 prevPrimary 不在顶层梯队内,新恢复的优先协议族会立即抢回首位。
+func orderResolvedIPs(upIPs []netip.Addr, prefer ipPreferMode, prevPrimary netip.Addr) []netip.Addr {
+	if len(upIPs) <= 1 {
+		return append([]netip.Addr(nil), upIPs...)
+	}
+	ordered := make([]netip.Addr, 0, len(upIPs))
+	topLen := len(upIPs)
+	switch prefer {
+	case ipPreferV4:
+		for _, ip := range upIPs {
+			if ip.Is4() {
+				ordered = append(ordered, ip)
+			}
+		}
+		if v4Count := len(ordered); v4Count > 0 {
+			topLen = v4Count
+		}
+		for _, ip := range upIPs {
+			if !ip.Is4() {
+				ordered = append(ordered, ip)
+			}
+		}
+	case ipPreferV6:
+		for _, ip := range upIPs {
+			if ip.Is6() {
+				ordered = append(ordered, ip)
+			}
+		}
+		if v6Count := len(ordered); v6Count > 0 {
+			topLen = v6Count
+		}
+		for _, ip := range upIPs {
+			if !ip.Is6() {
+				ordered = append(ordered, ip)
+			}
+		}
+	default:
+		ordered = append(ordered, upIPs...)
+	}
+	if prevPrimary.IsValid() {
+		for i := 1; i < topLen; i++ {
+			if ordered[i] == prevPrimary {
+				copy(ordered[1:i+1], ordered[0:i])
+				ordered[0] = prevPrimary
+				break
+			}
+		}
+	}
+	return ordered
+}
+
 // generateIPv6Pool 在 IPv6 CIDR 网段内预生成 count 个去重随机 IP;
 // 若前缀可用地址数小于 count, 自动截断为网段容量避免死循环。
 func generateIPv6Pool(p netip.Prefix, count int) []netip.Addr {
@@ -144,6 +366,7 @@ func randomIPv6InPrefix(p netip.Prefix) netip.Addr {
 // BackendOpts 保存后端多节点负载均衡、后台 TCP 在线检测、IPv6 网段随机后缀与域名解析缓存配置。
 type BackendOpts struct {
 	LB             string
+	CheckMode      string        // tcp(默认) 或 icmp
 	ConnectTimeout time.Duration // 多候选场景下非末尾候选的单次拨号超时(0 表示不单独截断,沿用剩余总超时)
 	CheckInterval  time.Duration // 0 表示禁用后台检测,按所有目标一直在线处理
 	CheckTimeout  time.Duration
@@ -152,12 +375,15 @@ type BackendOpts struct {
 	CheckRST      bool   // true 表示后台 TCP 探活结束时通过 SO_LINGER=0 直接发送 RST 终止
 	IPv6Rand      int    // 0 表示每次连接随机生成后缀; >0 表示启动时预生成并去重该数量的 IP
 	DNS           string
+	DNSMode       string        // merge(默认) 或 fastest
 	DNSTimeout    time.Duration
 	DNSTTL        time.Duration
+	IPPrefer      string
 }
 
 var defaultBackendOpts = BackendOpts{
 	LB:             "failover",
+	CheckMode:      "tcp",
 	ConnectTimeout: defaultConnectTimeout,
 	CheckInterval:  defaultCheckInterval,
 	CheckTimeout:  defaultCheckTimeout,
@@ -165,8 +391,10 @@ var defaultBackendOpts = BackendOpts{
 	CheckRise:     defaultCheckRise,
 	CheckRST:      true,
 	IPv6Rand:      0,
+	DNSMode:       "merge",
 	DNSTimeout:    defaultDNSTimeout,
 	DNSTTL:        defaultDNSTTL,
+	IPPrefer:      "auto",
 }
 
 func (o BackendOpts) orDefault() BackendOpts {
@@ -178,6 +406,9 @@ func (o BackendOpts) orDefault() BackendOpts {
 
 func (o BackendOpts) validate() error {
 	if _, err := parseLBStrategy(o.LB); err != nil {
+		return err
+	}
+	if _, err := parseCheckMode(o.CheckMode); err != nil {
 		return err
 	}
 	if o.IPv6Rand < 0 || o.IPv6Rand > maxIPv6RandCount {
@@ -203,11 +434,17 @@ func (o BackendOpts) validate() error {
 	if _, err := parseDNSServers(o.DNS); err != nil {
 		return err
 	}
+	if _, err := parseDNSMode(o.DNSMode); err != nil {
+		return err
+	}
 	if o.DNSTimeout <= 0 {
 		return fmt.Errorf("dns-timeout must be > 0 (got %s)", o.DNSTimeout)
 	}
 	if o.DNSTTL < 0 {
 		return fmt.Errorf("dns-ttl must be >= 0 (got %s)", o.DNSTTL)
+	}
+	if _, err := parseIPPrefer(o.IPPrefer); err != nil {
+		return err
 	}
 	return nil
 }
@@ -222,6 +459,12 @@ func (o BackendOpts) applyNodeParams(n *Node) (BackendOpts, error) {
 			return o, err
 		}
 		o.LB = v
+	}
+	if v, ok := n.paramString("check-mode"); ok {
+		if _, err := parseCheckMode(v); err != nil {
+			return o, err
+		}
+		o.CheckMode = v
 	}
 	if d, ok, err := n.paramDuration("connect-timeout"); err != nil {
 		return o, err
@@ -264,6 +507,12 @@ func (o BackendOpts) applyNodeParams(n *Node) (BackendOpts, error) {
 		}
 		o.DNS = v
 	}
+	if v, ok := n.paramString("dns-mode"); ok {
+		if _, err := parseDNSMode(v); err != nil {
+			return o, err
+		}
+		o.DNSMode = v
+	}
 	if d, ok, err := n.paramDuration("dns-timeout"); err != nil {
 		return o, err
 	} else if ok {
@@ -273,6 +522,12 @@ func (o BackendOpts) applyNodeParams(n *Node) (BackendOpts, error) {
 		return o, err
 	} else if ok {
 		o.DNSTTL = d
+	}
+	if v, ok := n.paramString("ip-prefer"); ok {
+		if _, err := parseIPPrefer(v); err != nil {
+			return o, err
+		}
+		o.IPPrefer = v
 	}
 	return o, nil
 }
@@ -393,6 +648,7 @@ func parseTargetSpec(raw string) (targetSpec, error) {
 	}
 	if lo == hi {
 		ts.portStr = strconv.Itoa(int(lo))
+		ts.raw = net.JoinHostPort(h, ts.portStr)
 	}
 
 	bracketed := strings.HasPrefix(raw, "[")
@@ -433,14 +689,15 @@ func parseAddrList(raw string) ([]string, error) {
 		if tok == "" {
 			continue
 		}
-		if _, err := parseTargetSpec(tok); err != nil {
+		ts, err := parseTargetSpec(tok)
+		if err != nil {
 			return nil, err
 		}
-		if seen[tok] {
+		if seen[ts.raw] {
 			return nil, fmt.Errorf("duplicate address %q", tok)
 		}
-		seen[tok] = true
-		out = append(out, tok)
+		seen[ts.raw] = true
+		out = append(out, ts.raw)
 	}
 	if len(out) == 0 {
 		return nil, fmt.Errorf("empty address list %q", raw)
@@ -456,12 +713,11 @@ func isDomainHost(host string) bool {
 	return err != nil
 }
 
-// resolvedTarget 保存域名节点最近一次解析并缓存的 IP(单端口时顺带预格式化 ip:port 消除热路径分配)。
+// resolvedTarget 保存后台探活验证通过的有序可用 IP 列表(单端口时顺带预格式化 ip:port 消除热路径分配)。
+// 严格单写多读: 仅由后台 probeDomainNode 原子发布,前台纯只读无锁。
 type resolvedTarget struct {
-	ip       netip.Addr
-	addr     string
-	ips      []netip.Addr // check-interval=0 按需解析模式下保留的完整去重 IP 列表(最多 maxProbeIPsPerDomain 个)
-	expireAt int64        // UnixNano,仅在 check-interval=0 按需缓存模式下用于判断 TTL 过期
+	ips   []netip.Addr // 按 ip-prefer 排序的当前可用 IP 列表(ips[0] 为首选)
+	addrs []string     // 仅 portLo == portHi 时预填充,与 ips 一一对应
 }
 
 type backendNode struct {
@@ -478,7 +734,6 @@ type backendNode struct {
 	up       atomic.Bool
 	resolved atomic.Pointer[resolvedTarget]
 
-	resolveMu sync.Mutex    // 串行化按需 DNS 解析(冷启动或 check-interval=0 过期/失效时)
 	triggerCh chan struct{} // 建连失败时唤醒域名节点立即重解析(非阻塞,缓冲 1)
 }
 
@@ -507,8 +762,11 @@ func (n *backendNode) formatWithIP(ip netip.Addr) (string, uint16) {
 }
 
 type backendPool struct {
-	nodes    []*backendNode
-	lb       LBStrategy
+	nodes     []*backendNode
+	lb        LBStrategy
+	checkMode checkMode
+	dnsMode   dnsMode
+	ipPrefer  ipPreferMode
 	opts     BackendOpts
 	bind     *parsedBind
 
@@ -521,7 +779,8 @@ type backendPool struct {
 	directProbe bool
 	bgCheck     bool
 
-	rrIdx atomic.Uint64
+	rrIdx  atomic.Uint64
+	dnsIdx atomic.Uint32 // 记录最近一次成功的自定义 DNS 服务器下标,主 DNS 故障时避免重复白等超时
 
 	mu     sync.Mutex
 	refs   int
@@ -535,6 +794,18 @@ func newBackendPool(addrs []string, opts BackendOpts, bind *parsedBind, directPr
 		return nil, err
 	}
 	lb, err := parseLBStrategy(opts.LB)
+	if err != nil {
+		return nil, err
+	}
+	cMode, err := parseCheckMode(opts.CheckMode)
+	if err != nil {
+		return nil, err
+	}
+	dMode, err := parseDNSMode(opts.DNSMode)
+	if err != nil {
+		return nil, err
+	}
+	ipPrefer, err := parseIPPrefer(opts.IPPrefer)
 	if err != nil {
 		return nil, err
 	}
@@ -593,6 +864,9 @@ func newBackendPool(addrs []string, opts BackendOpts, bind *parsedBind, directPr
 	return &backendPool{
 		nodes:       nodes,
 		lb:          lb,
+		checkMode:   cMode,
+		dnsMode:     dMode,
+		ipPrefer:    ipPrefer,
 		opts:        opts,
 		bind:        bind,
 		dnsServers:  dnsServers,
@@ -618,8 +892,8 @@ func (p *backendPool) key() string {
 		laddr = p.bind.laddr
 		mark = p.bind.mark
 	}
-	fmt.Fprintf(&b, "\x00%d\x00%d\x00%v\x00%v\x00%d\x00%d\x00%d\x00%d\x00%d\x00%v\x00%s\x00%d\x00%d\x00%s\x00%s\x00%d",
-		p.lb, p.opts.IPv6Rand, p.directProbe, p.bgCheck,
+	fmt.Fprintf(&b, "\x00%d\x00%d\x00%d\x00%d\x00%d\x00%v\x00%v\x00%d\x00%d\x00%d\x00%d\x00%d\x00%v\x00%s\x00%d\x00%d\x00%s\x00%s\x00%d",
+		p.lb, p.checkMode, p.dnsMode, p.ipPrefer, p.opts.IPv6Rand, p.directProbe, p.bgCheck,
 		p.opts.ConnectTimeout, p.opts.CheckInterval, p.opts.CheckTimeout, p.opts.CheckFall, p.opts.CheckRise, p.opts.CheckRST,
 		strings.Join(p.dnsServers, ","), p.opts.DNSTimeout, p.opts.DNSTTL,
 		iface, laddr, mark)
@@ -696,7 +970,10 @@ func (p *backendPool) Start() {
 	ctx, cancel := context.WithCancel(context.Background())
 	p.cancel = cancel
 
-	extra := fmt.Sprintf(" rst=%v", p.opts.CheckRST)
+	extra := fmt.Sprintf(" mode=%s", p.checkMode)
+	if p.checkMode == checkModeTCP {
+		extra += fmt.Sprintf(" rst=%v", p.opts.CheckRST)
+	}
 	if p.hasIPv6CIDR() {
 		extra += fmt.Sprintf(" ipv6-rand=%d", p.opts.IPv6Rand)
 	}
@@ -705,9 +982,9 @@ func (p *backendPool) Start() {
 		if len(p.dnsServers) > 0 {
 			dnsLabel = strings.Join(p.dnsServers, ",")
 		}
-		log.Printf("backend check started: targets=[%s] lb=%s interval=%s timeout=%s fall=%d rise=%d%s dns=%s dns-timeout=%s dns-ttl=%s",
+		log.Printf("backend check started: targets=[%s] lb=%s interval=%s timeout=%s fall=%d rise=%d%s dns=%s dns-mode=%s dns-timeout=%s dns-ttl=%s ip-prefer=%s",
 			p.addrsLabel(), p.lb, p.opts.CheckInterval, p.opts.CheckTimeout, p.opts.CheckFall, p.opts.CheckRise,
-			extra, dnsLabel, p.opts.DNSTimeout, p.opts.DNSTTL)
+			extra, dnsLabel, p.dnsMode, p.opts.DNSTimeout, p.opts.DNSTTL, p.ipPrefer)
 	} else {
 		log.Printf("backend check started: targets=[%s] lb=%s interval=%s timeout=%s fall=%d rise=%d%s",
 			p.addrsLabel(), p.lb, p.opts.CheckInterval, p.opts.CheckTimeout, p.opts.CheckFall, p.opts.CheckRise, extra)
@@ -723,36 +1000,31 @@ func (p *backendPool) Start() {
 	p.mu.Unlock()
 }
 
-// Stop 递减引用计数,归零时取消所有在途探活/DNS 请求并等待后台协程退出。
+// Stop 递减引用计数,归零时取消所有在途探活/DNS 请求并持锁等待后台协程退出(防止并发 Start/Stop 复用 WaitGroup)。
 func (p *backendPool) Stop() {
 	if !p.needsLifecycle() {
 		return
 	}
 	p.mu.Lock()
+	defer p.mu.Unlock()
 	if p.refs <= 0 {
-		p.mu.Unlock()
 		return
 	}
 	p.refs--
 	if p.refs > 0 {
-		p.mu.Unlock()
 		return
 	}
-	cancel := p.cancel
-	p.cancel = nil
-	p.mu.Unlock()
-
-	if cancel != nil {
-		cancel()
+	if p.cancel != nil {
+		p.cancel()
+		p.cancel = nil
 	}
 	p.wg.Wait()
 }
 
 func (p *backendPool) lookupIPs(parent context.Context, host string) ([]netip.Addr, error) {
-	runOne := func(res *net.Resolver) ([]netip.Addr, error) {
-		ctx, cancel := context.WithTimeout(parent, p.opts.DNSTimeout)
-		defer cancel()
-		raw, err := res.LookupNetIP(ctx, "ip", host)
+	lookupNet := p.ipPrefer.lookupNetwork()
+	runOne := func(ctx context.Context, res *net.Resolver) ([]netip.Addr, error) {
+		raw, err := res.LookupNetIP(ctx, lookupNet, host)
 		if err != nil {
 			return nil, err
 		}
@@ -762,35 +1034,110 @@ func (p *backendPool) lookupIPs(parent context.Context, host string) ([]netip.Ad
 			if !ip.IsValid() || slices.Contains(out, ip) {
 				continue
 			}
+			if (p.ipPrefer == ipPreferV4Only && !ip.Is4()) || (p.ipPrefer == ipPreferV6Only && !ip.Is6()) {
+				continue
+			}
 			out = append(out, ip)
 		}
 		if len(out) == 0 {
-			return nil, fmt.Errorf("dns lookup %s: no valid IP returned", host)
+			return nil, fmt.Errorf("dns lookup %s (%s): no valid IP returned", host, lookupNet)
 		}
 		return out, nil
 	}
 
 	if p.customRes != nil {
-		return runOne(p.customRes)
+		ctx, cancel := context.WithTimeout(parent, p.opts.DNSTimeout)
+		defer cancel()
+		return runOne(ctx, p.customRes)
 	}
-	if len(p.resolvers) == 0 {
-		return runOne(net.DefaultResolver)
+	if len(p.resolvers) <= 1 {
+		ctx, cancel := context.WithTimeout(parent, p.opts.DNSTimeout)
+		defer cancel()
+		if len(p.resolvers) == 0 {
+			return runOne(ctx, net.DefaultResolver)
+		}
+		return runOne(ctx, p.resolvers[0])
 	}
-	var lastErr error
-	for _, res := range p.resolvers {
-		if parent.Err() != nil {
-			if lastErr == nil {
-				lastErr = parent.Err()
+
+	// 多自定义 DNS 服务器并行解析:
+	//   - merge(默认): 等待全部 DNS 返回(或达到 DNSTimeout)后合并去重全部有效 IP, 部分 DNS 超时/失败时仍返回已收到的有效 IP;
+	//   - fastest: 首个返回有效 IP 的结果立即采用并取消其余在途请求。
+	ctx, cancel := context.WithTimeout(parent, p.opts.DNSTimeout)
+	defer cancel()
+
+	type dnsResult struct {
+		idx int
+		ips []netip.Addr
+		err error
+	}
+	resCh := make(chan dnsResult, len(p.resolvers))
+	for i, res := range p.resolvers {
+		i, res := i, res
+		go func() {
+			ips, err := runOne(ctx, res)
+			resCh <- dnsResult{idx: i, ips: ips, err: err}
+		}()
+	}
+
+	var (
+		merged   []netip.Addr
+		gotFirst bool
+		lastErr  error
+	)
+	for i := 0; i < len(p.resolvers); i++ {
+		select {
+		case r := <-resCh:
+			if r.err == nil && len(r.ips) > 0 {
+				if !gotFirst {
+					gotFirst = true
+					p.dnsIdx.Store(uint32(r.idx))
+				}
+				if p.dnsMode == dnsModeFastest {
+					cancel()
+					return r.ips, nil
+				}
+				for _, ip := range r.ips {
+					if !slices.Contains(merged, ip) {
+						merged = append(merged, ip)
+					}
+				}
+				continue
 			}
-			break
+			if r.err != nil {
+				lastErr = r.err
+			}
+		case <-ctx.Done():
+			if parent.Err() != nil {
+				return nil, parent.Err()
+			}
+			if len(merged) > 0 {
+				return merged, nil
+			}
+			if lastErr == nil {
+				lastErr = ctx.Err()
+			}
+			return nil, lastErr
 		}
-		ips, err := runOne(res)
-		if err == nil {
-			return ips, nil
-		}
-		lastErr = err
+	}
+	if len(merged) > 0 {
+		return merged, nil
+	}
+	if lastErr == nil {
+		lastErr = ctx.Err()
 	}
 	return nil, lastErr
+}
+
+// fallbackResolver 返回前台无可用缓存 IP 回落直连时传给 Go net.Dialer 的解析器:
+// 未配置自定义 -dns 时返回 nil(走 Go 默认系统 DNS); 配置了自定义 -dns 时使用最近成功/首个解析器。
+func (p *backendPool) fallbackResolver() *net.Resolver {
+	if p.customRes != nil {
+		return p.customRes
+	}
+	if len(p.resolvers) == 0 {
+		return nil
+	}
+	return p.resolvers[int(p.dnsIdx.Load())%len(p.resolvers)]
 }
 
 func (p *backendPool) probeTCP(parent context.Context, target string) error {
@@ -818,6 +1165,107 @@ func (p *backendPool) probeTCP(parent context.Context, target string) error {
 	return nil
 }
 
+var icmpProbeSeq atomic.Uint32
+
+func icmpChecksum(b []byte) uint16 {
+	var sum uint32
+	for i := 0; i+1 < len(b); i += 2 {
+		sum += uint32(b[i])<<8 | uint32(b[i+1])
+	}
+	if len(b)%2 == 1 {
+		sum += uint32(b[len(b)-1]) << 8
+	}
+	for sum>>16 != 0 {
+		sum = (sum & 0xffff) + (sum >> 16)
+	}
+	return ^uint16(sum)
+}
+
+func (p *backendPool) probeICMP(parent context.Context, ip netip.Addr) error {
+	ip = ip.WithZone("").Unmap()
+	if !ip.IsValid() {
+		return fmt.Errorf("icmp probe: invalid IP")
+	}
+	ctx, cancel := context.WithTimeout(parent, p.opts.CheckTimeout)
+	defer cancel()
+	dl, ok := ctx.Deadline()
+	if !ok {
+		dl = time.Now().Add(p.opts.CheckTimeout)
+	}
+
+	conn, isRaw, err := dialICMPConn(ctx, p.bind, ip)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+
+	if err := conn.SetDeadline(dl); err != nil {
+		return err
+	}
+	stopCancel := context.AfterFunc(ctx, func() {
+		_ = conn.SetDeadline(time.Unix(1, 0))
+	})
+	defer stopCancel()
+
+	id := uint16(rand.Uint32())
+	seq := uint16(icmpProbeSeq.Add(1))
+	token := rand.Uint64()
+
+	var req [16]byte
+	wantType := byte(0) // ICMPv4 Echo Reply
+	if ip.Is4() {
+		req[0] = 8 // ICMPv4 Echo Request
+	} else {
+		req[0] = 128 // ICMPv6 Echo Request
+		wantType = 129
+	}
+	binary.BigEndian.PutUint16(req[4:6], id)
+	binary.BigEndian.PutUint16(req[6:8], seq)
+	binary.BigEndian.PutUint64(req[8:16], token)
+	if ip.Is4() {
+		binary.BigEndian.PutUint16(req[2:4], icmpChecksum(req[:]))
+	}
+
+	if _, err := conn.Write(req[:]); err != nil {
+		return err
+	}
+
+	var buf [256]byte
+	for {
+		n, err := conn.Read(buf[:])
+		if err != nil {
+			return err
+		}
+		msg := buf[:n]
+		if isRaw && ip.Is4() {
+			if n < 20 || buf[0]>>4 != 4 {
+				continue
+			}
+			ihl := int(buf[0]&0x0f) * 4
+			if ihl < 20 || n < ihl {
+				continue
+			}
+			msg = buf[ihl:n]
+		}
+		if len(msg) != len(req) {
+			continue
+		}
+		if msg[0] != wantType || msg[1] != 0 {
+			continue
+		}
+		if isRaw && binary.BigEndian.Uint16(msg[4:6]) != id {
+			continue
+		}
+		if binary.BigEndian.Uint16(msg[6:8]) != seq {
+			continue
+		}
+		if binary.BigEndian.Uint64(msg[8:16]) != token {
+			continue
+		}
+		return nil
+	}
+}
+
 func (p *backendPool) probeNode(ctx context.Context, node *backendNode) {
 	if !node.isDomain {
 		p.probeDirectNode(ctx, node)
@@ -829,6 +1277,13 @@ func (p *backendPool) probeNode(ctx context.Context, node *backendNode) {
 func (p *backendPool) probeDirectNode(ctx context.Context, node *backendNode) {
 	failCount := 0
 	okCount := 0
+
+	var fixedIP netip.Addr
+	if !node.isIPv6CIDR {
+		if ip, err := netip.ParseAddr(node.host); err == nil {
+			fixedIP = ip.WithZone("").Unmap()
+		}
+	}
 
 	nextProbeTarget := func() string {
 		if node.isIPv6CIDR {
@@ -843,8 +1298,21 @@ func (p *backendPool) probeDirectNode(ctx context.Context, node *backendNode) {
 	}
 
 	probeOnce := func() {
-		target := nextProbeTarget()
-		err := p.probeTCP(ctx, target)
+		var (
+			target string
+			err    error
+		)
+		if p.checkMode == checkModeICMP {
+			ip := fixedIP
+			if node.isIPv6CIDR {
+				ip = node.pickIPv6()
+			}
+			target = ip.String()
+			err = p.probeICMP(ctx, ip)
+		} else {
+			target = nextProbeTarget()
+			err = p.probeTCP(ctx, target)
+		}
 		if ctx.Err() != nil {
 			return
 		}
@@ -890,25 +1358,31 @@ func (p *backendPool) probeDirectNode(ctx context.Context, node *backendNode) {
 
 func (p *backendPool) probeDomainNode(ctx context.Context, node *backendNode) {
 	var (
-		cachedIPs  []netip.Addr
-		resolvedAt time.Time
-		activeIP   netip.Addr
-		failCount  int
-		okCount    int
+		cachedIPs   []netip.Addr
+		lastUpIPs   []netip.Addr
+		resolvedAt  time.Time
+		prevPrimary netip.Addr
+		failCount   int
+		okCount     int
 	)
 
-	setActiveIP := func(ip netip.Addr) {
-		prev := activeIP
-		activeIP = ip
-		rt := &resolvedTarget{ip: ip}
+	publishUp := func(upIPs []netip.Addr) {
+		ordered := orderResolvedIPs(upIPs, p.ipPrefer, prevPrimary)
+		rt := &resolvedTarget{ips: ordered}
 		if node.portLo == node.portHi {
-			rt.addr = net.JoinHostPort(ip.String(), node.portStr)
+			rt.addrs = make([]string, len(ordered))
+			for i, ip := range ordered {
+				rt.addrs[i] = net.JoinHostPort(ip.String(), node.portStr)
+			}
 		}
+		prev := prevPrimary
+		prevPrimary = ordered[0]
+		lastUpIPs = ordered
 		node.resolved.Store(rt)
 		if !prev.IsValid() {
-			log.Printf("backend dns resolved: %s -> %s", node.rawAddr, ip)
-		} else if prev != ip {
-			log.Printf("backend dns updated: %s -> %s (was %s)", node.rawAddr, ip, prev)
+			log.Printf("backend dns resolved: %s -> %s (up=%d)", node.rawAddr, prevPrimary, len(ordered))
+		} else if prev != prevPrimary {
+			log.Printf("backend dns updated: %s -> %s (was %s, up=%d)", node.rawAddr, prevPrimary, prev, len(ordered))
 		}
 	}
 
@@ -920,10 +1394,10 @@ func (p *backendPool) probeDomainNode(ctx context.Context, node *backendNode) {
 				node.up.Store(true)
 				okCount = 0
 				log.Printf("backend check UP: %s (ip=%s, after %d consecutive successes)",
-					node.rawAddr, activeIP, p.opts.CheckRise)
+					node.rawAddr, prevPrimary, p.opts.CheckRise)
 			} else {
 				debugf("backend check %s (ip=%s) ok (%d/%d to UP)",
-					node.rawAddr, activeIP, okCount, p.opts.CheckRise)
+					node.rawAddr, prevPrimary, okCount, p.opts.CheckRise)
 			}
 		}
 	}
@@ -935,9 +1409,11 @@ func (p *backendPool) probeDomainNode(ctx context.Context, node *backendNode) {
 			if failCount >= p.opts.CheckFall {
 				node.up.Store(false)
 				failCount = 0
-				if activeIP.IsValid() {
+				lastUpIPs = nil
+				node.resolved.Store(nil)
+				if prevPrimary.IsValid() {
 					log.Printf("backend check DOWN: %s (ip=%s, after %d consecutive failures, err: %v)",
-						node.rawAddr, activeIP, p.opts.CheckFall, err)
+						node.rawAddr, prevPrimary, p.opts.CheckFall, err)
 				} else {
 					log.Printf("backend check DOWN: %s (after %d consecutive failures, err: %v)",
 						node.rawAddr, p.opts.CheckFall, err)
@@ -945,46 +1421,65 @@ func (p *backendPool) probeDomainNode(ctx context.Context, node *backendNode) {
 			} else {
 				debugf("backend check %s fail (%d/%d to DOWN): %v", node.rawAddr, failCount, p.opts.CheckFall, err)
 			}
+		} else {
+			lastUpIPs = nil
+			node.resolved.Store(nil)
 		}
 	}
 
 	probeIP := func(ip netip.Addr) error {
+		if p.checkMode == checkModeICMP {
+			return p.probeICMP(ctx, ip)
+		}
 		target, _ := node.formatWithIP(ip)
 		return p.probeTCP(ctx, target)
 	}
 
-	probeIPList := func(ips []netip.Addr, skipIP netip.Addr) (netip.Addr, error) {
+	probeAll := func(ips []netip.Addr) ([]netip.Addr, []netip.Addr, error) {
+		cands := selectProbeIPs(ips, p.ipPrefer, maxProbeIPsPerDomain)
+		if len(cands) == 0 {
+			return nil, nil, fmt.Errorf("no candidate IP for %s", node.rawAddr)
+		}
+		if len(cands) == 1 {
+			if err := probeIP(cands[0]); err != nil {
+				return nil, cands, err
+			}
+			return []netip.Addr{cands[0]}, cands, nil
+		}
+		errs := make([]error, len(cands))
+		var wg sync.WaitGroup
+		for i, ip := range cands {
+			i, ip := i, ip
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				errs[i] = probeIP(ip)
+			}()
+		}
+		wg.Wait()
+		var up []netip.Addr
 		var lastErr error
-		tried := 0
-		for _, ip := range ips {
-			if skipIP.IsValid() && ip == skipIP {
-				continue
-			}
-			if tried >= maxProbeIPsPerDomain {
-				break
-			}
-			tried++
-			if err := probeIP(ip); err == nil {
-				return ip, nil
+		for i, ip := range cands {
+			if errs[i] == nil {
+				up = append(up, ip)
 			} else {
-				lastErr = err
-			}
-			if ctx.Err() != nil {
-				return netip.Addr{}, ctx.Err()
+				lastErr = errs[i]
 			}
 		}
-		return netip.Addr{}, lastErr
+		return up, cands, lastErr
 	}
 
-	// probeOnce 执行一轮完整的 DNS 缓存校验 + TCP 探活。
-	// countFailure=false 用于建连失败触发的即时 DNS 刷新:仅在发现可用新 IP 时立刻切换,不提前消耗 fall 计数。
+	// probeOnce 执行一轮完整的 DNS 解析与并发 TCP 探活:
+	//   - 成功探活的 IP 按 ip-prefer 排序后原子发布到 node.resolved 供前台无锁使用;
+	//   - UP 状态下连续失败达 check-fall 标 DOWN 时(或本就处于 DOWN 状态探活失败时)清空 node.resolved 供前台回落 Go 原生 DNS 拨号;
+	//   - countFailure=false 用于建连失败触发的即时刷新, 仅尽快更新可用列表, 不提前消耗 fall 计数。
 	probeOnce := func(forceResolve bool, countFailure bool) {
 		now := time.Now()
 		cacheExpired := len(cachedIPs) == 0 || p.opts.DNSTTL <= 0 || now.Sub(resolvedAt) >= p.opts.DNSTTL
 		didResolve := false
 
-		// 1. 首次解析 / DNS 缓存过期 / 强制刷新时先解析域名
-		if forceResolve || cacheExpired || !activeIP.IsValid() {
+		// 1. 首次解析 / DNS 缓存过期 / 强制刷新时查询 DNS
+		if forceResolve || cacheExpired {
 			didResolve = true
 			ips, err := p.lookupIPs(ctx, node.host)
 			if ctx.Err() != nil {
@@ -993,67 +1488,31 @@ func (p *backendPool) probeDomainNode(ctx context.Context, node *backendNode) {
 			if err == nil && len(ips) > 0 {
 				cachedIPs = ips
 				resolvedAt = time.Now()
-				if activeIP.IsValid() && slices.Contains(cachedIPs, activeIP) {
-					if perr := probeIP(activeIP); perr == nil {
-						markSuccess()
-						return
-					} else if ctx.Err() != nil {
-						return
-					} else {
-						if okIP, err2 := probeIPList(cachedIPs, activeIP); okIP.IsValid() {
-							setActiveIP(okIP)
-							markSuccess()
-							return
-						} else if ctx.Err() != nil {
-							return
-						} else if err2 != nil {
-							perr = err2
-						}
-						if countFailure {
-							markFailure(perr)
-						}
-						return
-					}
-				}
-				// 初次解析或 DNS 已切换到新 IP 集合
-				if okIP, perr := probeIPList(cachedIPs, netip.Addr{}); okIP.IsValid() {
-					setActiveIP(okIP)
-					markSuccess()
-					return
-				} else if ctx.Err() != nil {
-					return
-				} else {
-					if !activeIP.IsValid() || !slices.Contains(cachedIPs, activeIP) {
-						setActiveIP(cachedIPs[0])
-					}
-					if countFailure {
-						markFailure(perr)
-					}
-					return
-				}
-			}
-			if !activeIP.IsValid() {
+			} else if len(cachedIPs) == 0 {
+				node.resolved.Store(nil)
 				if countFailure {
 					markFailure(err)
 				}
 				return
+			} else {
+				debugf("backend dns refresh %s failed (%v), keeping %d cached IP(s)", node.rawAddr, err, len(cachedIPs))
 			}
-			debugf("backend dns refresh %s failed (%v), keeping cached ip %s", node.rawAddr, err, activeIP)
 		}
 
-		// 2. DNS 缓存在有效期内:直接探测当前缓存的 activeIP
-		probeErr := probeIP(activeIP)
+		// 2. 并发探测当前缓存的全部候选 IP(最多 maxProbeIPsPerDomain 个)
+		upIPs, tested, probeErr := probeAll(cachedIPs)
 		if ctx.Err() != nil {
 			return
 		}
-		if probeErr == nil {
+		if len(upIPs) > 0 {
+			publishUp(upIPs)
 			markSuccess()
 			return
 		}
 
-		// 3. 当前缓存 IP 探测不通:立即忽略剩余 TTL 重新解析 DNS 并验证新 IP
+		// 3. 当前缓存 IP 全部不通且本轮尚未查 DNS: 立即忽略剩余 TTL 重解析并探测新出现的 IP
 		if !didResolve {
-			debugf("backend check %s (ip=%s) failed (%v), re-resolving DNS immediately", node.rawAddr, activeIP, probeErr)
+			debugf("backend check %s all %d cached IP(s) failed (%v), re-resolving DNS immediately", node.rawAddr, len(tested), probeErr)
 			ips, dnsErr := p.lookupIPs(ctx, node.host)
 			if ctx.Err() != nil {
 				return
@@ -1061,24 +1520,66 @@ func (p *backendPool) probeDomainNode(ctx context.Context, node *backendNode) {
 			if dnsErr == nil && len(ips) > 0 {
 				cachedIPs = ips
 				resolvedAt = time.Now()
-				if okIP, err2 := probeIPList(cachedIPs, activeIP); okIP.IsValid() {
-					setActiveIP(okIP)
-					markSuccess()
-					return
-				} else if ctx.Err() != nil {
-					return
-				} else if err2 != nil {
-					probeErr = err2
+				var fresh []netip.Addr
+				for _, ip := range selectProbeIPs(ips, p.ipPrefer, maxProbeIPsPerDomain) {
+					if !slices.Contains(tested, ip) {
+						fresh = append(fresh, ip)
+					}
 				}
-				if !slices.Contains(cachedIPs, activeIP) {
-					setActiveIP(cachedIPs[0])
+				if len(fresh) > 0 {
+					upIPs, testedFresh, err2 := probeAll(fresh)
+					if ctx.Err() != nil {
+						return
+					}
+					tested = append(tested[:len(tested):len(tested)], testedFresh...)
+					if len(upIPs) > 0 {
+						publishUp(upIPs)
+						markSuccess()
+						return
+					}
+					if err2 != nil {
+						probeErr = err2
+					}
 				}
 			} else if dnsErr != nil {
 				debugf("backend dns re-resolve %s failed: %v", node.rawAddr, dnsErr)
 			}
 		}
+
+		// 4. DNS 返回新 IP 全部不通时, 复测上一批曾健康且本轮未测过的旧 IP: 仍可达则继续保底, 并置过期以便下轮复查新 IP
+		if len(lastUpIPs) > 0 {
+			var fallbackOld []netip.Addr
+			for _, ip := range lastUpIPs {
+				if !slices.Contains(tested, ip) {
+					fallbackOld = append(fallbackOld, ip)
+				}
+			}
+			if len(fallbackOld) > 0 {
+				upIPs, _, err2 := probeAll(fallbackOld)
+				if ctx.Err() != nil {
+					return
+				}
+				if len(upIPs) > 0 {
+					resolvedAt = time.Time{}
+					publishUp(upIPs)
+					markSuccess()
+					debugf("backend check %s new IP(s) failed (%v), keeping reachable previous IP %s (up=%d)", node.rawAddr, probeErr, prevPrimary, len(upIPs))
+					return
+				}
+				if err2 != nil {
+					probeErr = err2
+				}
+			}
+		}
+
+		// 5. 无可用 IP: UP 状态下保留旧缓存直到连续失败满 check-fall 标 DOWN 时再清空;
+		// 若节点已处于 DOWN 状态(例如半恢复后再次失败), 立即清空避免残留失效 IP。
 		if countFailure {
 			markFailure(probeErr)
+		} else if !node.up.Load() {
+			okCount = 0
+			lastUpIPs = nil
+			node.resolved.Store(nil)
 		}
 	}
 
@@ -1104,15 +1605,9 @@ func (p *backendPool) probeDomainNode(ctx context.Context, node *backendNode) {
 	}
 }
 
-// notifyDialFail 在真实建连失败时通知域名节点刷新 DNS:
-//   - 后台检测启用时: 非阻塞唤醒后台协程立即重解析(限频防风暴);
-//   - 后台检测禁用(check-interval=0)时: 立即清空按需 DNS 缓存,使下一次建连/重试立刻重新解析。
+// notifyDialFail 在前台真实建连失败时非阻塞唤醒后台协程尽快重查 DNS 并重探(限频防风暴), 不修改缓存状态。
 func (p *backendPool) notifyDialFail(node *backendNode) {
-	if p == nil || !p.directProbe || node == nil || !node.isDomain {
-		return
-	}
-	if !p.bgCheck {
-		node.resolved.Store(nil)
+	if p == nil || !p.bgCheck || node == nil || !node.isDomain {
 		return
 	}
 	select {
@@ -1121,224 +1616,112 @@ func (p *backendPool) notifyDialFail(node *backendNode) {
 	}
 }
 
-func (p *backendPool) resolveDomainOnDemand(ctx context.Context, node *backendNode) (*resolvedTarget, bool, error) {
-	if rt := node.resolved.Load(); rt != nil && rt.ip.IsValid() {
-		if p.bgCheck || (p.opts.DNSTTL > 0 && time.Now().UnixNano() < rt.expireAt) {
-			return rt, true, nil
-		}
-	}
-	node.resolveMu.Lock()
-	defer node.resolveMu.Unlock()
-	if rt := node.resolved.Load(); rt != nil && rt.ip.IsValid() {
-		if p.bgCheck || (p.opts.DNSTTL > 0 && time.Now().UnixNano() < rt.expireAt) {
-			return rt, true, nil
-		}
-	}
-	ips, err := p.lookupIPs(ctx, node.host)
-	if err != nil {
-		return nil, false, err
-	}
-	if len(ips) > maxProbeIPsPerDomain {
-		ips = ips[:maxProbeIPsPerDomain]
-	}
-	rt := &resolvedTarget{ip: ips[0], ips: ips}
-	if node.portLo == node.portHi {
-		rt.addr = net.JoinHostPort(ips[0].String(), node.portStr)
-	}
-	if !p.bgCheck && p.opts.DNSTTL > 0 {
-		rt.expireAt = time.Now().Add(p.opts.DNSTTL).UnixNano()
-	}
-	node.resolved.Store(rt)
-	return rt, false, nil
-}
-
-// promoteResolvedIP 在 check-interval=0 多 IP 回退成功连上备选 IP 时,将其无竞态地提升为缓存首选 IP。
-func (p *backendPool) promoteResolvedIP(node *backendNode, rt *resolvedTarget, goodIP netip.Addr) {
-	if p.bgCheck || rt == nil || !goodIP.IsValid() || rt.ip == goodIP {
-		return
-	}
-	node.resolveMu.Lock()
-	defer node.resolveMu.Unlock()
-	if node.resolved.Load() != rt {
-		return
-	}
-	ips := make([]netip.Addr, 0, max(len(rt.ips), 1))
-	ips = append(ips, goodIP)
-	for _, ip := range rt.ips {
-		if ip != goodIP {
-			ips = append(ips, ip)
-		}
-	}
-	updated := &resolvedTarget{
-		ip:       goodIP,
-		ips:      ips,
-		expireAt: rt.expireAt,
-	}
-	if node.portLo == node.portHi {
-		updated.addr = net.JoinHostPort(goodIP.String(), node.portStr)
-	}
-	node.resolved.Store(updated)
-}
-
-// invalidateResolved 仅在缓存指针仍等于 rt 时清空按需 DNS 缓存,避免误删并发协程刚写回的新结果。
-func (p *backendPool) invalidateResolved(node *backendNode, rt *resolvedTarget) {
-	if p.bgCheck || rt == nil {
-		return
-	}
-	node.resolveMu.Lock()
-	if node.resolved.Load() == rt {
-		node.resolved.Store(nil)
-	}
-	node.resolveMu.Unlock()
-}
-
-// useNativeDomainDial 判断直连域名是否应绕过本地按需解析、直接交由 Go 原生 net.Dialer 处理:
-// 仅在禁用后台探活(check-interval=0)、禁用 DNS 缓存(dns-ttl=0)且使用系统默认解析器时生效，
-// 保留 RFC 6555 Happy Eyeballs 300ms 并发竞速并免去 resolveMu 锁串行化。
-func (p *backendPool) useNativeDomainDial() bool {
-	return !p.bgCheck && p.opts.DNSTTL == 0 && len(p.resolvers) == 0 && p.customRes == nil
-}
-
-// dialTarget 返回本次建连实际使用的 concrete target(ip:port 或域名:port)与实际端口号:
+// dialTarget 返回本次建连应使用的目标地址与端口(纯只读无锁):
 //   - IPv6 CIDR 网段: ipv6-rand=0 每次随机生成后缀, >0 从启动预生成的去重 IP 池中随机挑选;
-//   - 端口范围: 在 [portLo, portHi] 内随机选择一个端口;
-//   - 直连域名: 优先无锁读取后台探活验证通过的 IP(check-interval=0 且 dns-ttl>0 或自定义 DNS 时走按需解析;
-//     check-interval=0 且 dns-ttl=0 且系统默认 DNS 时保留原始域名交由 Go 原生 net.Dialer);
-//   - 非直连域名(Hops[1+] 或经 -F 链的 tcp://): 保留原始域名不做本地解析,仅展开随机端口。
-func (p *backendPool) dialTarget(ctx context.Context, node *backendNode) (string, uint16, error) {
+//   - 直连域名且后台已有探活通过的可用 IP: 返回排在首位的最优 IP;
+//   - 其余情况(纯 IP、非直连域名、或暂无后台可用 IP): 返回原始 host:port(含随机端口展开)。
+func (p *backendPool) dialTarget(node *backendNode) (string, uint16) {
 	if node.isIPv6CIDR {
-		addr, port := node.formatWithIP(node.pickIPv6())
-		return addr, port, nil
+		return node.formatWithIP(node.pickIPv6())
 	}
-	if node.isDomain && p.directProbe && !p.useNativeDomainDial() {
-		rt, _, err := p.resolveDomainOnDemand(ctx, node)
-		if err != nil {
-			return "", 0, err
+	if node.isDomain && p.directProbe {
+		if rt := node.resolved.Load(); rt != nil && len(rt.ips) > 0 {
+			if node.portLo == node.portHi && len(rt.addrs) > 0 {
+				return rt.addrs[0], node.portLo
+			}
+			return node.formatWithIP(rt.ips[0])
 		}
-		if node.portLo == node.portHi {
-			return rt.addr, node.portLo, nil
-		}
-		addr, port := node.formatWithIP(rt.ip)
-		return addr, port, nil
 	}
 	if node.portLo == node.portHi {
-		return node.rawAddr, node.portLo, nil
+		return node.rawAddr, node.portLo
 	}
 	port, portStr := node.pickPort()
-	return net.JoinHostPort(node.host, portStr), port, nil
+	return net.JoinHostPort(node.host, portStr), port
 }
 
-// dialCandidate 拨号单个候选节点:
-//   - 启用后台探活(check-interval>0)、纯 IP、IPv6 CIDR、非直连节点或走 Go 原生域名拨号: 直接展开单目标拨号;
-//   - 禁用后台探活(check-interval=0)且启用了 DNS 缓存或自定义 DNS 的直连域名: 保留解析出的全部 IP 依次回退,
-//     连通后提升为缓存首选 IP,若缓存内全部 IP 均失败则清空缓存并立即重解析一次尝试新 IP。
+// dialCandidate 拨号单个候选节点(前台纯只读无锁, 与后台探活彻底解耦):
+//   - 纯 IP、IPv6 CIDR 或非直连节点: 直接展开地址拨号;
+//   - 直连域名且后台已有可用 IP 列表: 按优先顺序逐个尝试, 失败一个自动重试下一个并唤醒后台刷新;
+//   - 直连域名暂无可用 IP(冷启动 / 全探活失败 / check-interval=0): 直接交由 Go 原生 net.Dialer 与 DNS 拨号(遵循 v4only/v6only)。
 func (p *backendPool) dialCandidate(
 	ctx context.Context,
 	node *backendNode,
-	dialFn func(ctx context.Context, addr string, port uint16) (net.Conn, error),
+	dialFn func(ctx context.Context, forceNet, addr string, res *net.Resolver) (net.Conn, error),
 ) (net.Conn, string, uint16, error) {
-	if !node.isDomain || !p.directProbe || p.bgCheck || p.useNativeDomainDial() {
-		targetAddr, port, err := p.dialTarget(ctx, node)
+	if !node.isDomain || !p.directProbe {
+		targetAddr, port := p.dialTarget(node)
+		conn, err := dialFn(ctx, "", targetAddr, nil)
 		if err != nil {
-			p.notifyDialFail(node)
-			return nil, "", 0, err
-		}
-		conn, err := dialFn(ctx, targetAddr, port)
-		if err != nil {
-			p.notifyDialFail(node)
 			return nil, targetAddr, port, err
 		}
 		return conn, targetAddr, port, nil
 	}
 
-	var (
-		triedIPs   [maxProbeIPsPerDomain * 2]netip.Addr
-		triedCount int
-		lastAddr   string
-		lastPort   uint16
-		lastErr    error
-	)
-	alreadyTried := func(ip netip.Addr) bool {
-		for k := 0; k < triedCount; k++ {
-			if triedIPs[k] == ip {
-				return true
-			}
-		}
-		return false
-	}
-
-	for pass := 0; pass < 2; pass++ {
-		if cerr := ctx.Err(); cerr != nil {
-			if lastErr == nil {
-				lastErr = cerr
-			}
-			break
-		}
-		rt, fromCache, err := p.resolveDomainOnDemand(ctx, node)
-		if err != nil {
-			lastErr = err
-			break
-		}
-		ips := rt.ips
-		if len(ips) == 0 && rt.ip.IsValid() {
-			ips = []netip.Addr{rt.ip}
-		}
-		for j, ip := range ips {
-			if alreadyTried(ip) {
-				continue
-			}
+	if rt := node.resolved.Load(); rt != nil && len(rt.ips) > 0 {
+		var (
+			lastAddr string
+			lastPort uint16
+			lastErr  error
+			hadFail  bool
+		)
+		for i, ip := range rt.ips {
 			if cerr := ctx.Err(); cerr != nil {
 				if lastErr == nil {
 					lastErr = cerr
 				}
 				break
 			}
-			if triedCount < len(triedIPs) {
-				triedIPs[triedCount] = ip
-				triedCount++
-			}
 			var targetAddr string
 			var port uint16
-			if j == 0 && ip == rt.ip && node.portLo == node.portHi && rt.addr != "" {
-				targetAddr, port = rt.addr, node.portLo
+			if node.portLo == node.portHi && i < len(rt.addrs) {
+				targetAddr, port = rt.addrs[i], node.portLo
 			} else {
 				targetAddr, port = node.formatWithIP(ip)
 			}
 
-			hasMoreUntried := false
-			for k := j + 1; k < len(ips); k++ {
-				if !alreadyTried(ips[k]) {
-					hasMoreUntried = true
-					break
-				}
-			}
 			ipCtx := ctx
 			var ipCancel context.CancelFunc
-			if (hasMoreUntried || (pass == 0 && fromCache)) && p.opts.ConnectTimeout > 0 {
+			if i+1 < len(rt.ips) && p.opts.ConnectTimeout > 0 {
 				ipCtx, ipCancel = context.WithTimeout(ctx, p.opts.ConnectTimeout)
 			}
-			conn, derr := dialFn(ipCtx, targetAddr, port)
+			conn, derr := dialFn(ipCtx, "", targetAddr, nil)
 			if ipCancel != nil {
 				ipCancel()
 			}
 			if derr == nil {
-				p.promoteResolvedIP(node, rt, ip)
+				if hadFail {
+					p.notifyDialFail(node)
+				}
 				return conn, targetAddr, port, nil
 			}
+			hadFail = true
 			lastAddr, lastPort, lastErr = targetAddr, port, derr
-			if hasMoreUntried {
+			if i+1 < len(rt.ips) {
 				debugf("domain %s ip %s failed (%v), trying next resolved IP", node.rawAddr, targetAddr, derr)
-			} else if pass == 0 && fromCache {
-				debugf("domain %s cached ip %s failed (%v), re-resolving DNS", node.rawAddr, targetAddr, derr)
 			}
 		}
-		p.invalidateResolved(node, rt)
-		if fromCache {
-			continue
+		p.notifyDialFail(node)
+		if lastErr == nil {
+			lastErr = fmt.Errorf("no resolved IP available for %s", node.rawAddr)
 		}
-		break
+		return nil, lastAddr, lastPort, lastErr
 	}
-	return nil, lastAddr, lastPort, lastErr
+
+	var targetAddr string
+	var port uint16
+	if node.portLo == node.portHi {
+		targetAddr, port = node.rawAddr, node.portLo
+	} else {
+		var portStr string
+		port, portStr = node.pickPort()
+		targetAddr = net.JoinHostPort(node.host, portStr)
+	}
+	conn, err := dialFn(ctx, p.ipPrefer.dialNetwork(), targetAddr, p.fallbackResolver())
+	if err != nil {
+		p.notifyDialFail(node)
+		return nil, targetAddr, port, err
+	}
+	return conn, targetAddr, port, nil
 }
 
 // appendCandidates 按负载均衡策略将候选节点追加到 dst:
@@ -1393,7 +1776,7 @@ func (p *backendPool) pickTargetAddr() string {
 	if len(cands) == 0 {
 		return ""
 	}
-	addr, _, _ := p.dialTarget(context.Background(), cands[0])
+	addr, _ := p.dialTarget(cands[0])
 	return addr
 }
 

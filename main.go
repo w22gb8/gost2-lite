@@ -77,15 +77,18 @@ func main() {
 	flag.StringVar(&base.Blacklist, "blacklist", "", "path to IP/CIDR blacklist config file (deny/allow prefixes; applies to direct egress dynamic proxy targets only, exempts -F chains and -L tcp:// static forwards; checks literal and resolved IPs via Dialer.Control)")
 	flag.StringVar(&base.Backend.LB, "lb", base.Backend.LB, "multi-backend load balance strategy: failover (priority order, default), rr (round-robin online), random (random online)")
 	flag.DurationVar(&base.Backend.ConnectTimeout, "connect-timeout", base.Backend.ConnectTimeout, "per-backend TCP connect timeout when trying multiple candidates (0 = disable sub-timeout, use remaining -timeout)")
-	flag.DurationVar(&base.Backend.CheckInterval, "check-interval", base.Backend.CheckInterval, "background TCP health check interval for multi-backend or domain backends (0 = disable check, treat all targets always UP)")
-	flag.DurationVar(&base.Backend.CheckTimeout, "check-timeout", base.Backend.CheckTimeout, "background TCP health check connect timeout")
-	flag.IntVar(&base.Backend.CheckFall, "check-fall", base.Backend.CheckFall, "consecutive TCP check failures to mark backend DOWN")
-	flag.IntVar(&base.Backend.CheckRise, "check-rise", base.Backend.CheckRise, "consecutive TCP check successes to mark backend UP")
+	flag.StringVar(&base.Backend.CheckMode, "check-mode", base.Backend.CheckMode, "background health check protocol: tcp (default) or icmp")
+	flag.DurationVar(&base.Backend.CheckInterval, "check-interval", base.Backend.CheckInterval, "background health check interval for multi-backend or domain backends (0 = disable check, treat all targets always UP)")
+	flag.DurationVar(&base.Backend.CheckTimeout, "check-timeout", base.Backend.CheckTimeout, "background health check timeout")
+	flag.IntVar(&base.Backend.CheckFall, "check-fall", base.Backend.CheckFall, "consecutive health check failures to mark backend DOWN")
+	flag.IntVar(&base.Backend.CheckRise, "check-rise", base.Backend.CheckRise, "consecutive health check successes to mark backend UP")
 	flag.BoolVar(&base.Backend.CheckRST, "check-rst", base.Backend.CheckRST, "terminate background TCP health check probe with RST (SO_LINGER=0) instead of FIN")
 	flag.IntVar(&base.Backend.IPv6Rand, "ipv6-rand", base.Backend.IPv6Rand, "IPv6 CIDR target suffix randomization: 0 = random per connection (default), >0 = pre-generate N unique IPs at startup (max 65536)")
 	flag.StringVar(&base.Backend.DNS, "dns", "", "custom DNS server(s) for backend domain resolution, e.g. 1.1.1.1 or 1.1.1.1:53,8.8.8.8:53 (empty = system resolver)")
+	flag.StringVar(&base.Backend.DNSMode, "dns-mode", base.Backend.DNSMode, "multi-DNS parallel lookup mode: merge (default, wait and deduplicate all) or fastest (use first valid response)")
 	flag.DurationVar(&base.Backend.DNSTimeout, "dns-timeout", base.Backend.DNSTimeout, "DNS lookup timeout for backend domain resolution")
-	flag.DurationVar(&base.Backend.DNSTTL, "dns-ttl", base.Backend.DNSTTL, "DNS cache duration for resolved backend IPs (0 = re-resolve every check interval, or every connection when check-interval=0)")
+	flag.DurationVar(&base.Backend.DNSTTL, "dns-ttl", base.Backend.DNSTTL, "DNS cache duration for background probe resolution (0 = re-resolve every check interval)")
+	flag.StringVar(&base.Backend.IPPrefer, "ip-prefer", base.Backend.IPPrefer, "IP family preference for domain backends: auto (default), v4, v6, v4only, or v6only")
 	flag.IntVar(&replayCap, "replay-cap", defaultReplayCap, "max entries per replay filter generation (<=0 = disable; falls back to SHADOWSOCKS_SF_CAPACITY env)")
 	flag.BoolVar(&dbg, "D", false, "enable debug log")
 	flag.BoolVar(&showVer, "V", false, "print version")
@@ -154,9 +157,9 @@ func main() {
 	if err := base.Backend.validate(); err != nil {
 		log.Fatalf("invalid backend config: %v", err)
 	}
-	debugf("defaults: retries=%d timeout=%s idle=%s close-up=%s close-down=%s error-close=%v splice=%v(supported=%v) user-timeout=%s mark=%s blacklist=%q lb=%s connect-timeout=%s check=%s/%s(fall=%d,rise=%d,rst=%v) ipv6-rand=%d dns=%q(timeout=%s,ttl=%s) replay-cap=%d",
+	debugf("defaults: retries=%d timeout=%s idle=%s close-up=%s close-down=%s error-close=%v splice=%v(supported=%v) user-timeout=%s mark=%s blacklist=%q lb=%s connect-timeout=%s check=%s:%s/%s(fall=%d,rise=%d,rst=%v) ipv6-rand=%d dns=%q(mode=%s,timeout=%s,ttl=%s,prefer=%s) replay-cap=%d",
 		base.Retries, base.Timeout, base.Idle, base.CloseUpTimeout, base.CloseDownTimeout, base.ErrorClose, base.Splice, spliceSupported, base.Sock.effectiveUserTimeout(), base.Bind.Mark.String(), base.Blacklist,
-		base.Backend.LB, base.Backend.ConnectTimeout, base.Backend.CheckInterval, base.Backend.CheckTimeout, base.Backend.CheckFall, base.Backend.CheckRise, base.Backend.CheckRST, base.Backend.IPv6Rand, base.Backend.DNS, base.Backend.DNSTimeout, base.Backend.DNSTTL, replayCap)
+		base.Backend.LB, base.Backend.ConnectTimeout, base.Backend.CheckMode, base.Backend.CheckInterval, base.Backend.CheckTimeout, base.Backend.CheckFall, base.Backend.CheckRise, base.Backend.CheckRST, base.Backend.IPv6Rand, base.Backend.DNS, base.Backend.DNSMode, base.Backend.DNSTimeout, base.Backend.DNSTTL, base.Backend.IPPrefer, replayCap)
 
 	poolReg := newBackendPoolRegistry()
 	var services []*Service

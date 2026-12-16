@@ -6,7 +6,8 @@ SS 协议支持基于 [go-gost/go-shadowsocks2](https://github.com/go-gost/go-sh
 ## 特性
 
 - **协议支持（仅 TCP）**：`socks5`、`http`（`CONNECT` / 明文转发 / WebSocket `Upgrade`）、`ss`（AEAD v1 & SS-2022）、`tcp`（静态端口转发），支持任意多级 `-F` 代理链
-- **多后端高可用与动态目标**：`-F` 与 `-L tcp://` 均支持多后端负载均衡（`failover` / `rr` / `random`）、后台 TCP 探活（默认 `SO_LINGER=0` RST 断连）、自定义 DNS 与 TTL 缓存（含单缓存 IP 黑洞快切重解析）、端口范围随机（`lo-hi`）及 IPv6 CIDR 随机后缀（`[prefix/len]:port`）
+- **多后端高可用与动态目标**：`-F` 与 `-L tcp://` 均支持多后端负载均衡（`failover` / `rr` / `random`）、端口范围随机（`lo-hi`）及 IPv6 CIDR 随机后缀（`[prefix/len]:port`）；支持后台 **TCP**（默认 `SO_LINGER=0` RST 断连）与 **ICMP / ICMPv6** 探活（Linux 优先非特权 `SOCK_DGRAM`，失败回退 `SOCK_RAW`，统一继承出口绑定）
+- **无锁后台 DNS 与双栈调度**：域名后端采用“后台单写、前台无锁只读”架构，支持多自定义 DNS 并行解析（`merge` 合并去重 / `fastest` 竞速）、`ip-prefer` 协议族偏好（`auto` / `v4` / `v6` / `v4only` / `v6only`）、多 IP 并发探活（单域名最多 8 个 IP 并保留双栈配额）、建连失败即时唤醒重解析（不加速消耗 `check-fall` 计数）、新 IP 不可达时自动复测保底旧健康 IP，以及未达 `check-fall` 前保留缓存抗抖动
 - **SS-2022 扩展填充（可选）**：支持通过 `0x8000` 帧长标记对连接初期前 N 帧（默认 8 帧，`64–900 B`）附加随机填充，默认关闭保持 100% 标准 SIP022 兼容，支持单边仅接收模式（`ext-pad=true&pad-chunks=0`）
 - **低内存与高吞吐**：
   - 转发层采用 `4 KiB ↔ 32766 B`（对齐两条 SS 记录，对接 SS-2022 大帧按需升 `72 KiB`）动态升降档共享缓冲池
@@ -35,17 +36,17 @@ CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o gost2-lite .
 # SS-2022 服务端（开启早期帧随机填充，搭配黑名单拦截本机及内网）
 ./gost2-lite -L "ss://2022-blake3-aes-256-gcm:BASE64_KEY@:8388?ext-pad=true" -blacklist /etc/gost2/blacklist.txt
 
-# 本地 SOCKS5 经 SS-2022 多后端转发（主备故障转移 + 自定义 DNS + 后台探活）
+# 本地 SOCKS5 经 SS-2022 多后端转发（主备故障转移 + 多 DNS 并行合并 + 双栈优先 + 后台探活）
 ./gost2-lite -L socks5://127.0.0.1:1080 \
-  -F "ss://2022-blake3-aes-256-gcm:BASE64_KEY@hk1.example.com:8388,hk2.example.com:8388?ext-pad=true&lb=failover&dns=1.1.1.1,8.8.8.8"
+  -F "ss://2022-blake3-aes-256-gcm:BASE64_KEY@hk1.example.com:8388,hk2.example.com:8388?ext-pad=true&lb=failover&dns=1.1.1.1,8.8.8.8&dns-mode=merge&ip-prefer=v4"
 
 # 多级代理链：本地 HTTP/SOCKS5 -> SS -> 上游 SOCKS5 -> 目标
 ./gost2-lite -L socks5://127.0.0.1:1080 -L http://127.0.0.1:8080 \
   -F "ss://2022-blake3-aes-256-gcm:BASE64_KEY@1.2.3.4:8388?ext-pad=true" \
   -F socks5://user:pass@5.6.7.8:1080
 
-# TCP 端口转发（多目标轮询、端口范围、IPv6 CIDR 随机后缀）
-./gost2-lite -L "tcp://:9000/10.0.0.2:443,10.0.0.3:443?lb=rr&check-interval=5s"
+# TCP 端口转发（多目标轮询、ICMP 探活、端口范围、IPv6 CIDR 随机后缀）
+./gost2-lite -L "tcp://:9000/10.0.0.2:443,10.0.0.3:443?lb=rr&check-mode=icmp&check-interval=5s"
 ./gost2-lite -L "tcp://:9001/[2001:db8::/64]:10000-20000?ipv6-rand=64"
 
 # 使用配置文件
@@ -57,11 +58,12 @@ CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o gost2-lite .
 通用格式：`scheme://[user:pass@]host:port[/path][?k=v&...]`（**必须显式指定 `scheme://`**；密码中含 `@ : / ? #` 会自动转义）。
 
 - `-L` 监听地址仅支持单个固定地址；
-- `-F` 节点地址与 `-L tcp://` 远端路径支持逗号或竖线分隔多后端、端口范围（`host:10000-20000`）及 IPv6 CIDR（`[2001:db8::/64]:443`）。
+- `-F` 节点地址与 `-L tcp://` 远端路径支持逗号或竖线分隔多后端、端口范围（`host:10000-20000`）及 IPv6 CIDR（`[2001:db8::/64]:443`）；
+- 仅第一跳 `-F` 与无 `-F` 的直连 `-L tcp://` 启用本地后台探活与域名解析，后续跳与经 `-F` 转发的 `tcp://` 目标仅做被动 LB 选路，不做本地 DNS 解析与直连探活。
 
 | Scheme | 别名 | 用途 | 专属 URL 查询参数与可用值 |
 |---|---|---|---|
-| `socks5` | `socks`, `socks5h` | `-L` / `-F` | 支持无认证与 `user:pass@` 认证（仅 `CONNECT`） |
+| `socks5` | `socks`, `socks5h` | `-L` / `-F` | 支持无认证与 `user:pass@` 认证（仅 `CONNECT`；带账密的 `-F` 仅通告密码认证 `0x02`） |
 | `http` | `http-proxy` | `-L` / `-F` | `mode=connect`（作 `-F` 末端时强制普通 HTTP 也走 `CONNECT` 隧道） |
 | `ss` | `shadowsocks` | `-L` / `-F` | `ext-pad=true/false`（默认 `false`）、`pad-chunks=N`（`>=0`，默认 `8`；`0` 仅接收不填充）、`min-pad=N`（`0–16380`，默认 `64`）、`max-pad=N`（`0–16380`，默认 `900`；`pad-chunks>0` 时须 `max-pad>0` 且 `min-pad<=max-pad`） |
 | `tcp` | — | `-L` / `-F` | `-L` 路径为远端目标列表（支持多后端/探活/端口范围/IPv6 CIDR）；`-F` 为纯 TCP 转发跳 |
@@ -90,13 +92,17 @@ CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o gost2-lite .
   splice: true,
   "nowait-ports": [22, 25, "2200-2210"],
   lb: "failover",
+  "check-mode": "tcp",
   "check-interval": "5s",
   "check-timeout": "2s",
   "check-fall": 3,
   "check-rise": 2,
   "check-rst": true,
   dns: "1.1.1.1,8.8.8.8",
+  "dns-mode": "merge",
+  "dns-timeout": "3s",
   "dns-ttl": "5m",
+  "ip-prefer": "auto",
 
   Routes: [
     {
@@ -110,13 +116,13 @@ CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o gost2-lite .
       blacklist: "/etc/gost2/blacklist.txt",
     },
     {
-      // 本地代理入口：多后端主备切换 + 自动探活与 DNS 缓存
+      // 本地代理入口：多后端主备切换 + 自动探活与双栈优先 DNS 缓存
       ServeNodes: [
         "socks5://127.0.0.1:1080",
         "http://127.0.0.1:8080",
       ],
       ChainNodes: [
-        "ss://2022-blake3-aes-256-gcm:BASE64_KEY@node1.example.com:8388,node2.example.com:8388?ext-pad=true",
+        "ss://2022-blake3-aes-256-gcm:BASE64_KEY@node1.example.com:8388,node2.example.com:8388?ext-pad=true&ip-prefer=v4",
       ],
       retries: 1,
     },
@@ -179,7 +185,7 @@ ff00::/8            # 组播地址 Multicast
 | `-F` | — | 节点 URL（可重复） | 代理链转发节点（仅 CLI） |
 | `-C` | — | 文件路径 | JSON5 配置文件路径（仅 CLI） |
 | `-timeout` | `5s` | `> 0` 时长（`<=0` 回退 `5s`） | 建连总超时（握手、拨号与重试） |
-| `-connect-timeout` | `2s` | `>= 0` 时长（`0` 禁用） | 多候选单次建连子超时；`0` 沿用剩余 `-timeout` |
+| `-connect-timeout` | `2s` | `>= 0` 时长（`0` 禁用） | 多候选/多 IP 拨号时非末尾候选的单次子超时；`0` 沿用剩余 `-timeout` |
 | `-retries` | `0` | `>= 0` 整数 | 拨号失败额外重试次数 |
 | `-idle` | `5m` | `>= 0` 时长（`0` 禁用） | 双向空闲超时（`splice` 不生效） |
 | `-close-up-timeout` | `2s` | 时长（`<=0` 立即强关） | 下行先结束后等待上行的空闲超时 |
@@ -194,15 +200,18 @@ ff00::/8            # 组播地址 Multicast
 | 参数 | 默认值 | 可用值 / 范围 | 说明 |
 |---|---|---|---|
 | `-lb` | `failover` | `failover` / `rr` / `random` | 主备优先 / 在线轮询 / 在线随机 |
-| `-check-interval` | `5s` | `>= 0` 时长（`0` 禁用） | 后台 TCP 探活间隔；`0` 时全目标恒 UP |
-| `-check-timeout` | `2s` | `> 0` 时长 | 后台探活单次连接超时 |
-| `-check-fall` | `3` | `>= 1` 整数 | 连续失败次数标记为 DOWN |
+| `-check-mode` | `tcp` | `tcp` / `icmp` | 后台探活协议：TCP 握手或 ICMP/ICMPv6 Echo（Linux 优先非特权 `SOCK_DGRAM`，失败回退 `SOCK_RAW`） |
+| `-check-interval` | `5s` | `>= 0` 时长（`0` 禁用） | 后台探活间隔（多后端或含域名生效）；`0` 时全目标恒 UP 且域名回落原生拨号 |
+| `-check-timeout` | `2s` | `> 0` 时长 | 后台单次探活超时（TCP 建连或 ICMP 等待回包） |
+| `-check-fall` | `3` | `>= 1` 整数 | 连续失败次数标记为 DOWN（域名节点标 DOWN 时清空缓存 IP） |
 | `-check-rise` | `2` | `>= 1` 整数 | 连续成功次数恢复为 UP |
-| `-check-rst` | `true` | `true` / `false` | 探活成功后以 `SO_LINGER=0` 发 RST 断连 |
-| `-ipv6-rand` | `0` | `0` – `65536` 整数 | IPv6 CIDR 随机：`0` 每连接随机；`>0` 预生成 N 个 |
-| `-dns` | `""` | 标准 IP 或 `ip:port`（逗号或竖线分隔）；`""` 系统解析 | 后端域名自定义 DNS，缺省端口 `:53` |
+| `-check-rst` | `true` | `true` / `false` | TCP 探活成功后以 `SO_LINGER=0` 发 RST 断连（仅 `check-mode=tcp`） |
+| `-ipv6-rand` | `0` | `0` – `65536` 整数 | IPv6 CIDR 随机：`0` 每连接随机；`>0` 预生成 N 个去重 IP |
+| `-dns` | `""` | 标准 IP 或 `ip:port`（逗号或竖线分隔）；`""` 系统解析 | 后端域名自定义 DNS，缺省端口 `:53`（不支持链路本地 IPv6 与组播） |
+| `-dns-mode` | `merge` | `merge` / `fastest` | 多自定义 DNS 并行解析：`merge` 等待合并去重；`fastest` 取首个有效响应 |
 | `-dns-timeout` | `3s` | `> 0` 时长 | 单次 DNS 解析超时 |
-| `-dns-ttl` | `5m` | `>= 0` 时长（`0` 不缓存） | 后端域名 IP 缓存时长 |
+| `-dns-ttl` | `5m` | `>= 0` 时长（`0` 每轮重查） | 后台探活域名 IP 缓存时长 |
+| `-ip-prefer` | `auto` | `auto` / `v4` / `v6` / `v4only` / `v6only` | 域名协议族偏好：`v4`/`v6` 软优先；`v4only`/`v6only` 强制锁族（含回落拨号） |
 
 ### TCP 调优、出口控制与安全
 
@@ -214,7 +223,7 @@ ff00::/8            # 组播地址 Multicast
 | `-tcp-nodelay` | `true` | `true` / `false` | 启用/禁用 `TCP_NODELAY` |
 | `-user-timeout` | `0` | `0` 自动；`<0` 内核默认；`>0` 显式时长 | Linux `TCP_USER_TIMEOUT`（`0` 自动算 `210s`） |
 | `-interface` | `""` | 网卡名（如 `eth0`）；`""` 不绑定 | 出站网卡绑定（Linux `SO_BINDTODEVICE`） |
-| `-laddr` | `""` | 标准纯 IPv4/IPv6（双栈逗号分隔） | 出站源 IP 绑定（不支持方括号/zone/`::ffff:`） |
+| `-laddr` | `""` | 标准纯 IPv4/IPv6（双栈逗号分隔） | 出站源 IP 绑定（不支持方括号/zone/`::ffff:`/链路本地 IPv6/组播） |
 | `-mark` | `0` | `0` – `4294967295`（十/十六进制）；`0` 禁用 | Linux `SO_MARK`（iptables/nftables fwmark） |
 | `-blacklist` | `""` | 文件路径（可重复）；`?blacklist=` 清空 | 仅直连出口动态代理生效，豁免 `-F` 与 `tcp://` |
 | `-replay-cap` | `10000` | `> 0` 整数（`<=0` 禁用） | 防重放表每代容量（回退 `SHADOWSOCKS_SF_CAPACITY`） |
